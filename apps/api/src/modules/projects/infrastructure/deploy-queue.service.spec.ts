@@ -79,13 +79,21 @@ class FakePreflight {
   ok = true;
   reason: string | null = null;
   metrics: Record<string, unknown> = {};
-  async check(): Promise<{ ok: boolean; reason: string | null; metrics: Record<string, unknown> }> {
+  lastParams: Record<string, unknown> | null = null;
+  async check(params: Record<string, unknown> = {}): Promise<{
+    ok: boolean;
+    reason: string | null;
+    metrics: Record<string, unknown>;
+  }> {
+    this.lastParams = params;
     return { ok: this.ok, reason: this.reason, metrics: this.metrics };
   }
 }
 
 class FakeDeployProject {
   readonly executed: string[] = [];
+  productionLimitMb = 0;
+  stagingLimitMb = 0;
   private release: (() => void) | null = null;
   private started: Promise<void> | null = null;
 
@@ -105,7 +113,11 @@ class FakeDeployProject {
     stagingLimitMb: number;
     databaseBudgetTotalMb: number;
   }> {
-    return { productionLimitMb: 0, stagingLimitMb: 0, databaseBudgetTotalMb: 0 };
+    return {
+      productionLimitMb: this.productionLimitMb,
+      stagingLimitMb: this.stagingLimitMb,
+      databaseBudgetTotalMb: 0,
+    };
   }
 
   /** Faz o deploy ficar pendente até o teste liberar. */
@@ -153,6 +165,8 @@ describe("DeployQueueService (fila global)", () => {
   afterEach(() => {
     if (previousLockDir === undefined) delete process.env.KORRELO_LOCK_DIR;
     else process.env.KORRELO_LOCK_DIR = previousLockDir;
+    delete process.env.KORRELO_SEQUENTIAL_PROJECTS;
+    delete process.env.KORRELO_SEQUENTIAL_BUILD;
     fs.rmSync(lockDir, { recursive: true, force: true });
   });
 
@@ -359,6 +373,123 @@ describe("DeployQueueService (fila global)", () => {
     const reloaded = await repo.findById(job.id);
     expect(reloaded?.status).toBe("queued");
     expect(reloaded?.stage).toBe("waiting-resources");
+  });
+
+  it("legacy mantém exatamente a reserva de staging no preflight", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const preflight = new FakePreflight();
+    const deploy = new FakeDeployProject();
+    deploy.productionLimitMb = 1757;
+    deploy.stagingLimitMb = 768;
+    const queue = buildQueue(repo, preflight, deploy);
+
+    const { job } = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "manual",
+    });
+    await queue.processNextJob();
+
+    expect(preflight.lastParams?.stagingReservationMb).toBe(768);
+    expect(preflight.lastParams?.productionLimitMb).toBe(1757);
+    expect(deploy.executed).toEqual(["proj-a"]);
+    const stats = await queue.getStats();
+    expect((stats.lastPreflight as Record<string, unknown>).deployStrategy).toBe("legacy");
+
+    const current = await repo.findById(job.id);
+    expect(current?.status === "running" || current?.status === "succeeded").toBe(true);
+  });
+
+  it("projeto sequencial usa o preflight da FASE DE BUILD (sem reserva de staging)", async () => {
+    process.env.KORRELO_SEQUENTIAL_PROJECTS = "proj-a";
+    const repo = new InMemoryDeployJobRepository();
+    const preflight = new FakePreflight();
+    const deploy = new FakeDeployProject();
+    deploy.productionLimitMb = 1757;
+    deploy.stagingLimitMb = 768;
+    const queue = buildQueue(repo, preflight, deploy);
+
+    await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "manual",
+    });
+    await queue.processNextJob();
+
+    expect(preflight.lastParams?.stagingReservationMb).toBe(0);
+    expect(preflight.lastParams?.productionLimitMb).toBe(1757);
+    expect(deploy.executed).toEqual(["proj-a"]);
+    const stats = await queue.getStats();
+    expect((stats.lastPreflight as Record<string, unknown>).deployStrategy).toBe("sequential");
+  });
+
+  it("sequencial com recursos de build insuficientes NÃO inicia o deploy", async () => {
+    process.env.KORRELO_SEQUENTIAL_PROJECTS = "proj-a";
+    const repo = new InMemoryDeployJobRepository();
+    const preflight = new FakePreflight();
+    preflight.ok = false;
+    preflight.reason = "memória livre insuficiente";
+    const deploy = new FakeDeployProject();
+    deploy.stagingLimitMb = 768;
+    const queue = buildQueue(repo, preflight, deploy);
+
+    const { job } = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "manual",
+    });
+    await queue.processNextJob();
+
+    expect(preflight.lastParams?.stagingReservationMb).toBe(0);
+    expect(deploy.executed).toEqual([]);
+    const current = await repo.findById(job.id);
+    expect(current?.status).toBe("queued");
+    expect(current?.stage).toBe("waiting-resources");
+  });
+
+  it("projeto sequencial SEM SHA completo continua no preflight legacy", async () => {
+    process.env.KORRELO_SEQUENTIAL_PROJECTS = "proj-a";
+    const repo = new InMemoryDeployJobRepository();
+    const preflight = new FakePreflight();
+    const deploy = new FakeDeployProject();
+    deploy.stagingLimitMb = 768;
+    const queue = buildQueue(repo, preflight, deploy);
+
+    await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a74222",
+      branch: "main",
+      trigger: "manual",
+    });
+    await queue.processNextJob();
+
+    expect(preflight.lastParams?.stagingReservationMb).toBe(768);
+    const stats = await queue.getStats();
+    expect((stats.lastPreflight as Record<string, unknown>).deployStrategy).toBe("legacy");
+  });
+
+  it("projeto fora da allowlist permanece legacy mesmo com SHA completo", async () => {
+    process.env.KORRELO_SEQUENTIAL_PROJECTS = "outro-projeto";
+    const repo = new InMemoryDeployJobRepository();
+    const preflight = new FakePreflight();
+    const deploy = new FakeDeployProject();
+    deploy.stagingLimitMb = 768;
+    const queue = buildQueue(repo, preflight, deploy);
+
+    await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "manual",
+    });
+    await queue.processNextJob();
+
+    expect(preflight.lastParams?.stagingReservationMb).toBe(768);
+    const stats = await queue.getStats();
+    expect((stats.lastPreflight as Record<string, unknown>).deployStrategy).toBe("legacy");
   });
 
   it("retry manual abre NOVA janela de recursos sem perder o histórico", async () => {

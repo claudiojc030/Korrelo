@@ -32,6 +32,33 @@ export function isSequentialBuildEnabledForProject(
   return allowlist.includes(id);
 }
 
+/**
+ * Estratégia AUTORIZADA para decidir o preflight da fila.
+ *
+ * Regras (as mesmas que o executor aplica):
+ *  - sem `KORRELO_SEQUENTIAL_PROJECTS`/opt-in global => legacy;
+ *  - projeto autorizado, mas sem SHA completo fixado => legacy (o executor
+ *    recusa rodar o sequencial sem SHA, nunca "cai" em silêncio);
+ *  - projeto autorizado + SHA completo => sequential.
+ *
+ * Não avalia recursos; apenas autorização e commit. O executor continua
+ * reavaliando staging/promoção e o isolamento de staging.
+ */
+export function isSequentialDeployCandidate(
+  projectId: string,
+  commitSha: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): { eligible: boolean; reason: string } {
+  if (!isSequentialBuildEnabledForProject(projectId, env)) {
+    return { eligible: false, reason: "projeto fora da allowlist ou pipeline desligado" };
+  }
+  const sha = (commitSha ?? "").trim();
+  if (!/^[a-f0-9]{40}$/i.test(sha)) {
+    return { eligible: false, reason: "commit não fixado (SHA completo é obrigatório)" };
+  }
+  return { eligible: true, reason: "allowlist + commit fixado" };
+}
+
 /** Texto estável para o painel/prévia (não decide recursos). */
 export function describeSequentialBuildMode(
   projectId: string,

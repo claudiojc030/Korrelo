@@ -11,6 +11,7 @@ import type { AdaptiveMemoryResult } from "../domain/adaptive-memory";
 import { WorkerLock } from "./worker-lock";
 import { ResourcePreflightService } from "./resource-preflight.service";
 import { DeployProjectUseCase } from "../application/deploy-project.use-case";
+import { isSequentialDeployCandidate } from "../application/sequential-deploy.enablement";
 import { PROJECT_REPOSITORY, type ProjectRepository } from "../domain/project.repository";
 
 /**
@@ -721,14 +722,33 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
       );
     }
 
+    // ESTRATÉGIA AUTORIZADA ANTES DO PREFLIGHT.
+    //
+    // O preflight do legacy soma a reserva de staging porque build e staging
+    // acontecem no mesmo comando. No sequencial eles são fases separadas: a
+    // fila deve cobrar apenas o requisito conservador da fase de BUILD. O
+    // staging e a promoção reavaliam recursos nos seus próprios limites.
+    //
+    // Sem allowlist + SHA completo fixado, nada muda (legacy byte a byte).
+    const strategy = isSequentialDeployCandidate(job.projectId, job.commitSha);
+    const effectiveStagingReservationMb = strategy.eligible ? 0 : stagingReservationMb;
+
     const preflight = await this.preflight.check({
       activeBuilds: 0,
-      stagingReservationMb,
+      stagingReservationMb: effectiveStagingReservationMb,
       productionReservedMb,
       productionLimitMb,
       productionContainerName,
     });
-    this.lastPreflight = { ...(preflight.metrics as unknown as Record<string, unknown>) };
+    this.lastPreflight = {
+      ...(preflight.metrics as unknown as Record<string, unknown>),
+      deployStrategy: strategy.eligible ? "sequential" : "legacy",
+      deployStrategyReason: strategy.reason,
+    };
+    this.logger.log(
+      `[deploy] job ${job.id} (projeto ${job.projectId}) estratégia de preflight: ` +
+        `${strategy.eligible ? "sequential (fase de build)" : "legacy"} - ${strategy.reason}`,
+    );
 
     if (!preflight.ok) {
       const windowAttempt = (this.resourceAttempts.get(job.id) ?? 0) + 1;

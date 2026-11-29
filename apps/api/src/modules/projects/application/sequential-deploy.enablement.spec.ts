@@ -1,9 +1,11 @@
 import {
   describeSequentialBuildMode,
   isSequentialBuildEnabledForProject,
+  isSequentialDeployCandidate,
 } from "./sequential-deploy.enablement";
 
 const PROJECT = "mesatta-1";
+const SHA = "b7a7422248ebab6f746da9e605cec7d1c96003c1";
 
 describe("ativação sequencial por projeto", () => {
   it("default absoluto é desligado", () => {
@@ -56,5 +58,26 @@ describe("ativação sequencial por projeto", () => {
       enabled: true,
       reason: "pipeline sequencial habilitado para este projeto",
     });
+  });
+
+  it("candidato sequencial exige allowlist E SHA completo fixado", () => {
+    const enabled = { KORRELO_SEQUENTIAL_PROJECTS: PROJECT };
+
+    expect(isSequentialDeployCandidate(PROJECT, SHA, enabled)).toEqual({
+      eligible: true,
+      reason: "allowlist + commit fixado",
+    });
+    expect(isSequentialDeployCandidate("outro-projeto", SHA, enabled).eligible).toBe(false);
+    expect(isSequentialDeployCandidate(PROJECT, null, enabled).eligible).toBe(false);
+    expect(isSequentialDeployCandidate(PROJECT, "", enabled).eligible).toBe(false);
+    expect(isSequentialDeployCandidate(PROJECT, "b7a74222", enabled).eligible).toBe(false);
+    expect(isSequentialDeployCandidate(PROJECT, `${SHA.slice(0, 39)}z`, enabled).eligible).toBe(false);
+    expect(isSequentialDeployCandidate(PROJECT, SHA, {}).eligible).toBe(false);
+  });
+
+  it("kill switch também impede o candidato sequencial", () => {
+    const env = { KORRELO_SEQUENTIAL_PROJECTS: PROJECT, KORRELO_SEQUENTIAL_BUILD: "0" };
+
+    expect(isSequentialDeployCandidate(PROJECT, SHA, env).eligible).toBe(false);
   });
 });

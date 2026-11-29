@@ -71,7 +71,7 @@ import {
 import type { HealthcheckConfig } from "../domain/container-orchestrator";
 import { StagingDeployIntegrationService } from "./staging-deploy-integration.service";
 import { SequentialDeployRunner } from "./sequential-deploy.runner";
-import { isSequentialBuildEnabledForProject } from "./sequential-deploy.enablement";
+import { isSequentialBuildEnabledForProject, isSequentialDeployCandidate } from "./sequential-deploy.enablement";
 import {
   assessStagingIsolation,
   isStagingIsolationRequired,
@@ -582,15 +582,28 @@ export class DeployProjectUseCase {
             ),
           );
         } else {
-          if (isSequentialBuildEnabledForProject(project.id)) {
-            this.deployLogger.warn(
-              "staging-start",
-              context,
-              `pipeline sequencial recusado: ${
-                stagingIsolation.sequentialAllowed
-                  ? "commit não fixado ou orquestrador incompatível"
-                  : stagingIsolation.blocker ?? "isolamento insuficiente"
-              }; mantendo fluxo conservador`,
+          // SEM FALLBACK SILENCIOSO.
+          //
+          // A fila já cobrou o preflight de BUILD porque este projeto + SHA
+          // foram reconhecidos como sequenciais. Se o executor não conseguir
+          // rodar o sequencial, continuar no legacy usaria uma reserva de
+          // memória DIFERENTE da que a fila aprovou. Bloqueia antes do build.
+          const candidate = isSequentialDeployCandidate(project.id, job.commitSha);
+          if (candidate.eligible) {
+            const reason = !stagingIsolation.sequentialAllowed
+              ? stagingIsolation.blocker ?? "isolamento de staging insuficiente"
+              : this.sequentialRunner === null
+                ? "runner sequencial indisponível"
+                : job.commitSha !== deployConfig.commitSha
+                  ? `workspace no commit ${String(deployConfig.commitSha).slice(0, 7)} difere do job ${String(job.commitSha).slice(0, 7)}`
+                  : !Boolean(deployConfig.commitSha) || !Boolean(candidateImage)
+                    ? "workspace/imagem do commit não preparados"
+                    : "orquestrador sem as operações do pipeline sequencial";
+            throw new DeployFailure(
+              `Pipeline sequencial AUTORIZADO, mas não executável: ${reason}. ` +
+                "O deploy foi bloqueado antes de qualquer build; a produção não foi tocada. " +
+                "Corrija a condição ou remova o projeto da allowlist — não há fallback silencioso.",
+              false,
             );
           }
           const hostWait = await this.resourcePreflight.waitForSafeHost({
