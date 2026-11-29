@@ -492,6 +492,204 @@ describe("DeployQueueService (fila global)", () => {
     expect((stats.lastPreflight as Record<string, unknown>).deployStrategy).toBe("legacy");
   });
 
+  it("staging-only reutiliza o job do commit adotando o gatilho staging (nunca promove)", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    (queue as unknown as { kick: () => void }).kick = () => undefined;
+
+    const failed = new DeployJob(
+      "job-failed-manual",
+      "proj-a",
+      "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      "main",
+      "manual",
+      "failed",
+      5,
+      "complete",
+      "Recursos insuficientes",
+      "",
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      new Date(),
+      new Date(),
+      new Date(),
+    );
+    await repo.save(failed);
+
+    const result = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "staging",
+    });
+
+    expect(result.created).toBe(true);
+    expect(result.job.id).toBe("job-failed-manual");
+    expect(result.job.trigger).toBe("staging");
+    expect((await repo.findById("job-failed-manual"))?.trigger).toBe("staging");
+  });
+
+  it("staging-only RECUSA job aberto de outro gatilho em vez de herdar promoção", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    (queue as unknown as { kick: () => void }).kick = () => undefined;
+
+    const open = DeployJob.create({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "manual",
+    });
+    await repo.save(open);
+
+    await expect(
+      queue.enqueue({
+        projectId: "proj-a",
+        commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+        branch: "main",
+        trigger: "staging",
+      }),
+    ).rejects.toThrow(/staging-only/);
+
+    const untouched = await repo.findById(open.id);
+    expect(untouched?.trigger).toBe("manual");
+    expect(untouched?.status).toBe("queued");
+    expect(untouched?.attempt).toBe(0);
+  });
+
+  it("staging-only aprovado não bloqueia o deploy real do mesmo commit", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    (queue as unknown as { kick: () => void }).kick = () => undefined;
+
+    const staging = new DeployJob(
+      "job-staging-ok",
+      "proj-a",
+      "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      "main",
+      "staging",
+      "succeeded",
+      1,
+      "complete",
+      null,
+      "",
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      new Date(),
+      new Date(),
+      new Date(),
+    );
+    await repo.save(staging);
+
+    const repeated = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "staging",
+    });
+    expect(repeated.created).toBe(false);
+
+    const deploy = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "manual",
+    });
+    expect(deploy.created).toBe(true);
+    expect(deploy.job.trigger).toBe("manual");
+    expect((await repo.findById("job-staging-ok"))?.trigger).toBe("manual");
+  });
+
+  it("staging-only sobre commit JÁ implantado reenfileira como staging (sem promover)", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    (queue as unknown as { kick: () => void }).kick = () => undefined;
+
+    const deployed = new DeployJob(
+      "job-deployed-manual",
+      "proj-a",
+      "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      "main",
+      "manual",
+      "succeeded",
+      1,
+      "complete",
+      null,
+      "",
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      new Date(),
+      new Date(),
+      new Date(),
+    );
+    await repo.save(deployed);
+
+    const manualAgain = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "manual",
+    });
+    expect(manualAgain.created).toBe(false);
+
+    const staging = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "staging",
+    });
+    expect(staging.created).toBe(true);
+    expect(staging.job.trigger).toBe("staging");
+  });
+
+  it("retry manual preserva o gatilho original", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    (queue as unknown as { kick: () => void }).kick = () => undefined;
+
+    const failed = new DeployJob(
+      "job-retry-trigger",
+      "proj-a",
+      "sha-1",
+      "main",
+      "manual",
+      "failed",
+      1,
+      "complete",
+      "falhou",
+      "",
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      new Date(),
+      new Date(),
+      new Date(),
+    );
+    await repo.save(failed);
+
+    const retried = await queue.retry("job-retry-trigger");
+    expect(retried?.job.trigger).toBe("manual");
+  });
+
   it("retry manual abre NOVA janela de recursos sem perder o histórico", async () => {
     const repo = new InMemoryDeployJobRepository();
     const preflight = new FakePreflight();

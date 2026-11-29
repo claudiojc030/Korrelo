@@ -359,6 +359,14 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
 
     const open = await this.jobRepository.findOpenByProject(params.projectId);
     if (open) {
+      // Staging-only NUNCA pode "herdar" um job aberto de outro gatilho: ele
+      // promoveria a produção ao terminar. Recusa explícita em vez de mentir.
+      if (params.trigger === "staging" && open.trigger !== "staging") {
+        throw new ConflictException(
+          `Já existe um deploy ${open.trigger} (${open.status}) para este projeto. ` +
+            "Aguarde terminar ou cancele antes de pedir o staging-only.",
+        );
+      }
       const sameCommit = params.commitSha !== null && open.commitSha === params.commitSha;
       if (sameCommit) {
         return { job: open, created: false };
@@ -404,15 +412,28 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
     if (params.commitSha) {
       const existing = await this.jobRepository.findByProjectAndCommit(params.projectId, params.commitSha);
       if (existing) {
-        if (existing.status === "succeeded" && !params.force) {
-          // Já implantado: não é job novo.
+        // Staging-only aprovado NÃO é "já implantado": um deploy real do mesmo
+        // commit precisa rodar. Sem isso, o job único (projeto+commit) ficaria
+        // succeeded como staging e o deploy promocional nunca aconteceria.
+        const stagingRequest = params.trigger === "staging";
+        const stagingNeedsJob = stagingRequest && existing.trigger !== "staging";
+        const stagingOnlyValidated = existing.status === "succeeded" && existing.trigger === "staging";
+        const needsRealDeploy = stagingOnlyValidated && !stagingRequest;
+        if (existing.status === "succeeded" && !params.force && !needsRealDeploy && !stagingNeedsJob) {
+          // Já implantado (ou o mesmo staging-only já foi validado).
           return { job: existing, created: false };
         }
         // Retry controlado: o mesmo commit volta pra fila.
-        const requeued = existing.requeued();
+        //
+        // O job é único por (projeto, commit). Se o pedido atual é staging-only
+        // e o job antigo era manual/webhook, o gatilho PRECISA ser atualizado;
+        // caso contrário o worker promoveria a produção.
+        const requeued = existing.requeued(params.trigger);
         this.resourceAttempts.delete(existing.id);
         this.resourceWaitUntil.delete(existing.id);
-        this.logger.log(`[deploy] job ${existing.id} reativado (tentativa ${existing.attempt + 1})`);
+        this.logger.log(
+          `[deploy] job ${existing.id} reativado (tentativa ${existing.attempt + 1}, gatilho ${params.trigger})`,
+        );
         const saved = await this.jobRepository.save(requeued);
         this.kick();
         return { job: saved, created: true };

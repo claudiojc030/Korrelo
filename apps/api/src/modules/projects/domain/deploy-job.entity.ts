@@ -350,14 +350,19 @@ export class DeployJob {
    * Reativa o job para a fila (retry controlado): zera o estado de execução,
    * incrementa a tentativa e limpa o erro anterior. O histórico do job
    * (log) é preservado.
+   *
+   * `requestedTrigger` permite que um staging-only reutilize o job único do
+   * commit (unique projectId+commitSha) SEM herdar o gatilho antigo — senão um
+   * job manual/webhook falho seria reenfileirado por `deploy-staging` e
+   * promoveria a produção.
    */
-  requeued(): DeployJob {
+  requeued(requestedTrigger?: DeployJobTrigger): DeployJob {
     return new DeployJob(
       this.id,
       this.projectId,
       this.commitSha,
       this.branch,
-      this.trigger,
+      requestedTrigger ?? this.trigger,
       "queued",
       this.attempt + 1,
       "queued",
