@@ -2,6 +2,30 @@ import { Injectable } from "@nestjs/common";
 import { promises as fs } from "node:fs";
 import simpleGit from "simple-git";
 import type { RepositoryCloner } from "../domain/repository-cloner";
+import {
+  COMPOSE_FILENAME,
+  COMPOSE_JOB_PREFIX,
+  COMPOSE_PREVIOUS_FILENAME,
+  COMPOSE_ROLLBACK_FILENAME,
+} from "../domain/container-orchestrator";
+
+/**
+ * Artefatos de RECUPERAÇÃO gerados pelo Korrelo no workspace.
+ *
+ * `git clean -fd` apaga untracked; sem estas exclusões ele removia o compose
+ * estável/rollback antes de o deploy conseguir snapshotá-los, deixando o
+ * container em produção sem nenhuma configuração para o rollback.
+ */
+const PRESERVED_ON_CLEAN = [
+  COMPOSE_FILENAME,
+  COMPOSE_PREVIOUS_FILENAME,
+  COMPOSE_ROLLBACK_FILENAME,
+  `${COMPOSE_JOB_PREFIX}*`,
+];
+
+function cleanArgs(): string[] {
+  return ["clean", "-fd", ...PRESERVED_ON_CLEAN.flatMap((pattern) => ["-e", pattern])];
+}
 
 async function directoryExists(dirPath: string): Promise<boolean> {
   try {
@@ -36,8 +60,11 @@ export class SimpleGitRepositoryCloner implements RepositoryCloner {
       // recusa nos dois casos: untracked no caminho de um arquivo que chegou
       // no commit novo, OU tracked com alteração local não commitada. Reset
       // completo pro HEAD antes do pull evita os dois de uma vez.
+      //
+      // EXCEÇÃO: os composes de recuperação do Korrelo NÃO são "sobra". Sem
+      // eles o rollback perde a configuração da versão em produção.
       await git.raw(["checkout", "--", "."]);
-      await git.raw(["clean", "-fd"]);
+      await git.raw(cleanArgs());
       await git.pull();
       return;
     }
@@ -122,9 +149,11 @@ export class SimpleGitRepositoryCloner implements RepositoryCloner {
     const git = simpleGit(destPath);
     await git.remote(["set-url", "origin", authenticatedUrl]);
 
-    // Workspace gerenciado pelo Korrelo: alterações locais são sobra.
+    // Workspace gerenciado pelo Korrelo: alterações locais são sobra —
+    // EXCETO os composes de recuperação, que precisam sobreviver ao próximo
+    // deploy para o snapshot/rollback.
     await git.raw(["checkout", "--", "."]).catch(() => undefined);
-    await git.raw(["clean", "-fd"]).catch(() => undefined);
+    await git.raw(cleanArgs()).catch(() => undefined);
 
     const expected = params.commitSha ?? null;
     const ref = expected ?? params.branch ?? "HEAD";

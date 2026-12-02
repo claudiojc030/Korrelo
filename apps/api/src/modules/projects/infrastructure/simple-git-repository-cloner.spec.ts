@@ -98,4 +98,35 @@ describe("SimpleGitRepositoryCloner.prepareCommit", () => {
       }),
     ).rejects.toThrow();
   });
+
+  it("preserva composes de recuperação e remove apenas sobras no clean", async () => {
+    const cloner = new SimpleGitRepositoryCloner();
+    const dest = path.join(cloneDir, "preserva-recuperacao");
+
+    await cloner.prepareCommit(repoDir, dest, undefined, {
+      branch: "develop",
+      commitSha: developCommit,
+    });
+
+    const recoveryFiles = [
+      "docker-compose.korrelo.yml",
+      "docker-compose.korrelo.previous.yml",
+      "docker-compose.korrelo.rollback.yml",
+      "docker-compose.korrelo.job-caed57f1.yml",
+    ];
+    for (const name of recoveryFiles) {
+      fs.writeFileSync(path.join(dest, name), `# ${name}\n`);
+    }
+    fs.writeFileSync(path.join(dest, "sobra-untracked.txt"), "x");
+
+    await cloner.prepareCommit(repoDir, dest, undefined, {
+      branch: "develop",
+      commitSha: developCommit,
+    });
+
+    for (const name of recoveryFiles) {
+      expect(fs.existsSync(path.join(dest, name))).toBe(true);
+    }
+    expect(fs.existsSync(path.join(dest, "sobra-untracked.txt"))).toBe(false);
+  });
 });

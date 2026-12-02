@@ -740,6 +740,26 @@ export class DeployProjectUseCase {
       // container de produção não é reiniciado.
       // ------------------------------------------------------------------
       if (!stagingOnly) {
+        // RECUPERAÇÃO PRECISA ESTAR PREPARADA ANTES DE TOCAR NA PRODUÇÃO.
+        //
+        // O alvo de rollback escolhe, nesta ordem: snapshot vivo, compose
+        // estável e, por último, o compose DESTE job (mesma configuração que
+        // será promovida, com a tag anterior explícita). Se nenhum arquivo
+        // existir, o rollback não tem como recriar o container: bloqueia.
+        const rollbackConfig = await this.rollbackDeployConfig(deployConfig, context);
+        const rollbackComposePath = path.resolve(
+          projectPath,
+          rollbackConfig.composeFilePath ?? COMPOSE_FILENAME,
+        );
+        if (!(await fileExists(rollbackComposePath))) {
+          throw new DeployFailure(
+            "Recuperação NÃO preparada: não existe snapshot, compose estável nem compose do job " +
+              `(${rollbackComposePath}). Promoção bloqueada; a produção não foi tocada. ` +
+              "Restaure a configuração de produção antes de tentar novamente.",
+            false,
+          );
+        }
+
         // PRÉ-REQUISITO DE RECUPERAÇÃO + ADOÇÃO SEGURA (P1-3).
         // O alvo de rollback é SEMPRE comprovado: currentImage existente ou a
         // imagem que o container real executa (adotada). Nada é inventado.

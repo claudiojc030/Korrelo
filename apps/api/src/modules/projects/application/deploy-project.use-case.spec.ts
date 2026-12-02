@@ -61,6 +61,7 @@ class FakeOrchestrator {
   buildCalls = 0;
   startStagingCalls = 0;
   failRemoveStaging = false;
+  deleteJobComposeOnStaging = false;
   rollbackCalls: { previousImage: string; config?: any }[] = [];
   removeStagingCalls = 0;
   removeStagingConfigs: any[] = [];
@@ -102,6 +103,9 @@ class FakeOrchestrator {
       }
     }
     this.stagingCalls += 1;
+    if (this.deleteJobComposeOnStaging && config?.composeFilePath) {
+      fs.rmSync(path.resolve(config.projectPath, config.composeFilePath), { force: true });
+    }
     if (this.failStaging) throw new Error("falha no staging");
     return "staging ok";
   }
@@ -417,6 +421,7 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     orchestrator.buildCalls = 0;
     orchestrator.startStagingCalls = 0;
     orchestrator.failRemoveStaging = false;
+    orchestrator.deleteJobComposeOnStaging = false;
     orchestrator.stagingImageId = SEQUENTIAL_IMAGE_ID;
     orchestrator.productionImageId = SEQUENTIAL_IMAGE_ID;
     orchestrator.containerImageCalls = 0;
@@ -459,6 +464,22 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     };
     deployLock.held = true;
     selfUpdateState.running = false;
+
+    // Isola os artefatos de compose entre testes: cada caso semeia o que precisa.
+    const workspaceProjectDir = path.join(tempWorkspaceDir, "proj-1");
+    fs.mkdirSync(workspaceProjectDir, { recursive: true });
+    for (const name of [
+      "docker-compose.korrelo.yml",
+      "docker-compose.korrelo.previous.yml",
+      "docker-compose.korrelo.rollback.yml",
+    ]) {
+      fs.rmSync(path.join(workspaceProjectDir, name), { force: true });
+    }
+    for (const name of fs.readdirSync(workspaceProjectDir)) {
+      if (name.startsWith("docker-compose.korrelo.job-")) {
+        fs.rmSync(path.join(workspaceProjectDir, name), { force: true });
+      }
+    }
 
     projectRepository.project = new ProjectEntity(
       "proj-1",
@@ -1079,6 +1100,27 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     expect(orchestrator.rollbackCalls[0]?.config?.composeFilePath).toBe(
       "docker-compose.korrelo.rollback.yml",
     );
+  });
+
+  it("sem compose estável, o rollback usa o compose do job com a imagem anterior", async () => {
+    // Nenhum compose estável foi semeado (caso real do workspace limpo).
+    healthChecker.results = [true, false];
+
+    await expect(useCase.executeJob(makeJob("abcdef1234567890"))).rejects.toThrow();
+
+    expect(orchestrator.promoteCalls).toBe(1);
+    expect(orchestrator.rollbackCalls).toHaveLength(1);
+    expect(orchestrator.rollbackCalls[0].config?.composeFilePath).toMatch(/^docker-compose\.korrelo\.job-/);
+    expect(orchestrator.rollbackCalls[0].previousImage).toBe("korrelo-x:commit-antiga");
+  });
+
+  it("promoção é BLOQUEADA quando nenhum compose de recuperação existe", async () => {
+    orchestrator.deleteJobComposeOnStaging = true;
+
+    await expect(useCase.executeJob(makeJob())).rejects.toThrow(/Recuperação NÃO preparada/);
+
+    expect(orchestrator.promoteCalls).toBe(0);
+    expect(orchestrator.rollbackCalls).toHaveLength(0);
   });
 
   it("a tag vai explícita no env-file do job e o arquivo é removido no fim", async () => {
