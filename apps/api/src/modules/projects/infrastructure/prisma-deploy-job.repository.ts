@@ -19,6 +19,10 @@ export class PrismaDeployJobRepository implements DeployJobRepository {
       update: {
         commitSha: job.commitSha,
         branch: job.branch,
+        // O gatilho precisa ser persistido: um staging-only reutiliza o job
+        // único (projeto+commit) e, sem esta coluna, o worker lê o gatilho
+        // antigo do banco e promove a produção.
+        trigger: job.trigger,
         status: job.status,
         attempt: job.attempt,
         stage: job.stage,

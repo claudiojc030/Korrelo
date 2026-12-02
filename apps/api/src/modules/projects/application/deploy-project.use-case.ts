@@ -202,6 +202,7 @@ export class DeployProjectUseCase {
      * roda exatamente como antes.
      */
     @Optional()
+    @Inject(SequentialDeployRunner)
     private readonly sequentialRunner: SequentialDeployRunner | null = null,
   ) {}
 
