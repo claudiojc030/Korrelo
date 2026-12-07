@@ -21,6 +21,7 @@ function config(): DeployConfig {
     imageTag: "commit-aaaaaaabbbbb",
     composeFilePath: "docker-compose.korrelo.job-1.yml",
     composeEnvFilePath: "/tmp/.compose.env",
+    projectId: "8452004c-0000-0000-0000-000000000000",
     commitSha: "a".repeat(40),
   };
 }
@@ -34,6 +35,12 @@ function harness(options: {
   stagingError?: Error;
   imageIds?: Array<string | null>;
   containerIds?: Array<string | null>;
+  metadata?: {
+    imageId: string;
+    labels: Record<string, string>;
+    architecture: string | null;
+    os: string | null;
+  } | null;
 } = {}) {
   const calls: string[] = [];
   const waits = [...(options.waits ?? [{ safe: true }, { safe: true }])];
@@ -58,6 +65,7 @@ function harness(options: {
       calls.push("container");
       return containerIds.length > 0 ? (containerIds.shift() as string | null) : IMAGE_ID;
     }),
+    imageMetadata: jest.fn(async () => options.metadata ?? null),
   };
   const preflight: SequentialPhasePreflight = {
     waitForSafeHost: jest.fn(async (_input) => {
@@ -99,12 +107,79 @@ describe("SequentialDeployRunner", () => {
     expect(calls).toEqual(["wait", "build", "image", "wait", "staging", "image", "container"]);
     expect(preflight.waitForSafeHost).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ requiredMemoryMb: 1024, stagingReservationMb: 0 }),
+      expect.objectContaining({ phase: "build", requiredMemoryMb: 1024, stagingReservationMb: 0 }),
     );
     expect(preflight.waitForSafeHost).toHaveBeenNthCalledWith(
       2,
-      expect.objectContaining({ requiredMemoryMb: 768, stagingReservationMb: 0 }),
+      expect.objectContaining({ phase: "staging", requiredMemoryMb: 0, stagingReservationMb: 768 }),
     );
+  });
+
+  it("reutiliza imagem com projeto+commit+fingerprint válidos sem build", async () => {
+    const fingerprint = "f".repeat(64);
+    const { runner, orchestrator, preflight, calls } = harness({
+      metadata: {
+        imageId: IMAGE_ID,
+        labels: {
+          "korrelo.projectId": "8452004c-0000-0000-0000-000000000000",
+          "korrelo.commitSha": "a".repeat(40),
+          "korrelo.buildFingerprint": fingerprint,
+        },
+        architecture: process.arch === "x64" ? "amd64" : process.arch,
+        os: "linux",
+      },
+    });
+    const base = input();
+    const result = await runner.prepare({
+      ...base,
+      config: { ...base.config, buildFingerprint: fingerprint },
+    });
+
+    expect(result.imageId).toBe(IMAGE_ID);
+    expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
+    expect(orchestrator.startStaging).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(["image", "wait", "staging", "image", "container"]);
+    expect(preflight.waitForSafeHost).toHaveBeenCalledTimes(1);
+    expect(preflight.waitForSafeHost).toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "staging", stagingReservationMb: 768 }),
+    );
+  });
+
+  it("fingerprint divergente força build normal", async () => {
+    const { runner, orchestrator } = harness({
+      metadata: {
+        imageId: IMAGE_ID,
+        labels: {
+          "korrelo.projectId": "8452004c-0000-0000-0000-000000000000",
+          "korrelo.commitSha": "a".repeat(40),
+          "korrelo.buildFingerprint": "outro",
+        },
+        architecture: process.arch === "x64" ? "amd64" : process.arch,
+        os: "linux",
+      },
+    });
+    const base = input();
+
+    await runner.prepare({
+      ...base,
+      config: { ...base.config, buildFingerprint: "f".repeat(64) },
+    });
+
+    expect(orchestrator.buildCandidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("imagem igual à de produção com identidade inválida falha fechado", async () => {
+    const base = input();
+    const { runner, orchestrator } = harness({ metadata: null });
+
+    await expect(
+      runner.prepare({
+        ...base,
+        productionImage: "korrelo-mesatta-8452004c:commit-aaaaaaabbbbb",
+        config: { ...base.config, buildFingerprint: "f".repeat(64) },
+      }),
+    ).rejects.toMatchObject({ phase: "build" });
+    expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
   });
 
   it("não builda quando o preflight da primeira fase reprova", async () => {

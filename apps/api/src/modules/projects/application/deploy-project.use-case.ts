@@ -34,6 +34,7 @@ import {
 } from "../../github/domain/github-installation.repository";
 import { PortAllocator } from "../infrastructure/port-allocator";
 import { DockerComposeFileBuilder } from "../infrastructure/docker-compose-file-builder";
+import { computeBuildFingerprint } from "../infrastructure/build-fingerprint";
 import {
   getProjectSecretsDir,
   getProjectSecretsPath,
@@ -336,16 +337,10 @@ export class DeployProjectUseCase {
       }
 
       // ------------------------------------------------------------------
-      // 3. imagem versionada por commit
+      // 3. imagem versionada por commit + fingerprint dos inputs de build
       // ------------------------------------------------------------------
       const deployHealth = parseDeployHealthConfig(project.healthcheckConfig);
       const imageName = sanitizeContainerName(project.id, project.name);
-      const imageTag = `commit-${prepared.sha.slice(0, 12)}`;
-      candidateImage = `${imageName}:${imageTag}`;
-      previousImage = project.currentImage;
-      await this.deployJobRepository.save(
-        job.withImageInfo({ previousImage, candidateImage, imageTag }),
-      );
 
       // ------------------------------------------------------------------
       // 4. arquivos: secrets FORA do contexto, .dockerignore garantido,
@@ -400,12 +395,52 @@ export class DeployProjectUseCase {
       }
 
       const runtimeIsolation = resolveProjectRuntimeIsolation(project.id);
+
+      // Dockerfile próprio do projeto tem precedência (o dono do projeto
+      // sabe o que está fazendo) - mas o .dockerignore obrigatório já foi
+      // garantido acima (o segredo NÃO entra no contexto).
+      const dockerfilePath = path.join(projectPath, "Dockerfile");
+      const hasCustomDockerfile = await fileExists(dockerfilePath);
+      let dockerfileContent: string;
+      if (!hasCustomDockerfile) {
+        const { dockerfile, dockerignore: generatedIgnore } = this.dockerfileGenerator.generate(stack, {
+          useCacheMounts: await this.orchestrator.supportsBuildKit(),
+          buildMemoryMb: plan.stagingLimitMb,
+        });
+        await fs.writeFile(dockerfilePath, dockerfile, "utf-8");
+        if (!(await fileExists(path.join(projectPath, ".dockerignore")))) {
+          await fs.writeFile(path.join(projectPath, ".dockerignore"), generatedIgnore, "utf-8");
+        }
+        dockerfileContent = dockerfile;
+      } else {
+        dockerfileContent = await fs.readFile(dockerfilePath, "utf-8");
+      }
+      const dockerignoreContent = await fs
+        .readFile(path.join(projectPath, ".dockerignore"), "utf-8")
+        .catch(() => "");
+      const buildFingerprint = computeBuildFingerprint({
+        commitSha: prepared.sha,
+        dockerfile: dockerfileContent,
+        dockerignore: dockerignoreContent,
+        stack,
+      });
+      // A tag carrega o fingerprint: duas configurações de build do MESMO
+      // commit nunca compartilham a mesma tag. Uma imagem válida em produção
+      // não é sobrescrita por um rebuild com Dockerfile diferente.
+      const imageTag = `commit-${prepared.sha.slice(0, 12)}-${buildFingerprint.slice(0, 12)}`;
+      candidateImage = `${imageName}:${imageTag}`;
+      previousImage = project.currentImage;
+      await this.deployJobRepository.save(
+        job.withImageInfo({ previousImage, candidateImage, imageTag }),
+      );
+
       deployConfig = {
         projectPath,
         containerName,
         hostPort,
         containerPort: stack.recommendedPort ?? 3000,
         memoryLimitMb: plan.productionLimitMb,
+        buildFingerprint,
         isolation: runtimeIsolation.enabled
           ? {
               enabled: true,
@@ -442,21 +477,6 @@ export class DeployProjectUseCase {
         healthTimeoutMs: deployHealth.timeoutMs,
         memswapLimitMb: this.parseMemswapLimitMb(),
       };
-
-      // Dockerfile próprio do projeto tem precedência (o dono do projeto
-      // sabe o que está fazendo) - mas o .dockerignore obrigatório já foi
-      // garantido acima (o segredo NÃO entra no contexto).
-      const hasCustomDockerfile = await fileExists(path.join(projectPath, "Dockerfile"));
-      if (!hasCustomDockerfile) {
-        const { dockerfile, dockerignore: generatedIgnore } = this.dockerfileGenerator.generate(stack, {
-          useCacheMounts: await this.orchestrator.supportsBuildKit(),
-          buildMemoryMb: plan.stagingLimitMb,
-        });
-        await fs.writeFile(path.join(projectPath, "Dockerfile"), dockerfile, "utf-8");
-        if (!(await fileExists(path.join(projectPath, ".dockerignore")))) {
-          await fs.writeFile(path.join(projectPath, ".dockerignore"), generatedIgnore, "utf-8");
-        }
-      }
 
       const composeContent = this.composeFileBuilder.build(deployConfig, stack.language);
       // Um compose por job: se o staging falhar, o compose ESTÁVEL de
@@ -564,6 +584,7 @@ export class DeployProjectUseCase {
             config: deployConfig,
             productionLimitMb: plan.productionLimitMb,
             productionContainerName: project.containerName,
+            productionImage: project.currentImage,
             buildRequirementMb: 1024,
             stagingRequirementMb: plan.stagingLimitMb,
             log: (message) => this.deployLogger.log("staging-start", context, message),

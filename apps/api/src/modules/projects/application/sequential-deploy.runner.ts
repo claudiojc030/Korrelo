@@ -20,6 +20,13 @@ export interface SequentialPhaseOrchestrator {
   startStaging(config: DeployConfig): Promise<string>;
   imageId(reference: string): Promise<string | null>;
   containerImageId(containerName: string): Promise<string | null>;
+  /** Metadados/labels da imagem; opcional para compatibilidade com fakes. */
+  imageMetadata?(reference: string): Promise<{
+    imageId: string;
+    labels: Record<string, string>;
+    architecture: string | null;
+    os: string | null;
+  } | null>;
 }
 
 export interface SequentialPhasePreflight {
@@ -29,6 +36,7 @@ export interface SequentialPhasePreflight {
     requiredMemoryMb?: number;
     requiredDiskMb?: number;
     stagingReservationMb?: number;
+    phase?: "build" | "staging" | "promote";
     log?: (message: string) => void;
   }): Promise<{ safe: boolean; reason: string | null; waitedSec: number; attempts: number }>;
 }
@@ -37,6 +45,10 @@ export interface SequentialPrepareInput {
   config: DeployConfig;
   productionLimitMb: number;
   productionContainerName: string | null;
+  /** Tag atualmente usada pela produção (não pode ser sobrescrita). */
+  productionImage?: string | null;
+  /** Permite desligar o reuso explicitamente (default: ligado). */
+  imageReuseEnabled?: boolean;
   /** Pico/limite da fase de build (default do preflight quando omitido). */
   buildRequirementMb: number;
   /** Limite do container de staging (vira o requisito da fase). */
@@ -86,48 +98,75 @@ export class SequentialDeployRunner {
       );
     }
 
-    // FASE 1 — build. Não reserva staging: ele ainda não existe.
-    const buildWait = await this.preflight.waitForSafeHost({
-      productionLimitMb: input.productionLimitMb,
-      productionContainerName: input.productionContainerName,
-      requiredMemoryMb: input.buildRequirementMb,
-      stagingReservationMb: 0,
-      log: input.log,
-    });
-    if (!buildWait.safe) {
-      throw new SequentialDeployError(
-        "preflight-build",
-        `Recursos insuficientes para o build (${buildWait.reason ?? "sem folga"}). Produção intocada.`,
-      );
-    }
-
-    const buildStartedAt = Date.now();
-    let buildLog: string;
-    try {
-      buildLog = await this.orchestrator.buildCandidate(input.config);
-    } catch (error) {
+    const productionImage = input.productionImage ?? null;
+    const reuseEnabled = input.imageReuseEnabled !== false;
+    const reusable = reuseEnabled && (await this.isReusableImage(input.config, reference));
+    if (!reusable && productionImage === reference) {
       throw new SequentialDeployError(
         "build",
-        `Build falhou antes de qualquer container: ${error instanceof Error ? error.message : String(error)}`,
+        `A imagem em produção (${reference}) existe, mas não pôde ser validada. ` +
+          "O deploy não vai sobrescrever a tag em uso.",
       );
     }
-    const buildDurationMs = Date.now() - buildStartedAt;
 
-    const builtImageId = await this.orchestrator.imageId(reference);
-    if (!builtImageId) {
-      throw new SequentialDeployError(
-        "image-missing",
-        "A imagem construída não pôde ser verificada; staging bloqueado.",
-        true,
-      );
+    let buildLog = "";
+    let buildDurationMs = 0;
+    let builtImageId: string | null = null;
+
+    if (reusable) {
+      builtImageId = await this.orchestrator.imageId(reference);
+      if (!builtImageId) {
+        throw new SequentialDeployError(
+          "image-missing",
+          "A imagem reutilizável desapareceu antes do staging; build não foi feito.",
+        );
+      }
+      input.log("Imagem do commit já existe e é reutilizável; build será pulado.");
+    } else {
+      // FASE 1 — build. Não reserva staging: ele ainda não existe.
+      const buildWait = await this.preflight.waitForSafeHost({
+        phase: "build",
+        productionLimitMb: input.productionLimitMb,
+        productionContainerName: input.productionContainerName,
+        requiredMemoryMb: input.buildRequirementMb,
+        stagingReservationMb: 0,
+        log: input.log,
+      });
+      if (!buildWait.safe) {
+        throw new SequentialDeployError(
+          "preflight-build",
+          `Recursos insuficientes para o build (${buildWait.reason ?? "sem folga"}). Produção intocada.`,
+        );
+      }
+
+      const buildStartedAt = Date.now();
+      try {
+        buildLog = await this.orchestrator.buildCandidate(input.config);
+      } catch (error) {
+        throw new SequentialDeployError(
+          "build",
+          `Build falhou antes de qualquer container: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      buildDurationMs = Date.now() - buildStartedAt;
+
+      builtImageId = await this.orchestrator.imageId(reference);
+      if (!builtImageId) {
+        throw new SequentialDeployError(
+          "image-missing",
+          "A imagem construída não pôde ser verificada; staging bloqueado.",
+          true,
+        );
+      }
     }
 
     // FASE 2 — staging. O build terminou; a reserva dele não é mais somada.
     const stagingWait = await this.preflight.waitForSafeHost({
+      phase: "staging",
       productionLimitMb: input.productionLimitMb,
       productionContainerName: input.productionContainerName,
-      requiredMemoryMb: input.stagingRequirementMb,
-      stagingReservationMb: 0,
+      requiredMemoryMb: 0,
+      stagingReservationMb: input.stagingRequirementMb,
       log: input.log,
     });
     if (!stagingWait.safe) {
@@ -177,6 +216,26 @@ export class SequentialDeployRunner {
       buildDurationMs,
       stagingWaitSec: stagingWait.waitedSec,
     };
+  }
+
+  /**
+   * Só reutiliza quando projeto + commit + fingerprint batem. A ausência de
+   * qualquer label (inclusive imagens antigas sem labels) força rebuild.
+   */
+  private async isReusableImage(config: DeployConfig, reference: string): Promise<boolean> {
+    if (!config.buildFingerprint || !config.projectId || !config.commitSha) return false;
+    if (typeof this.orchestrator.imageMetadata !== "function") return false;
+    const metadata = await this.orchestrator.imageMetadata(reference).catch(() => null);
+    if (!metadata) return false;
+    const labels = metadata.labels ?? {};
+    if (labels["korrelo.projectId"] !== config.projectId) return false;
+    if (labels["korrelo.commitSha"] !== config.commitSha) return false;
+    if (labels["korrelo.buildFingerprint"] !== config.buildFingerprint) return false;
+
+    const expectedArch = process.arch === "x64" ? "amd64" : process.arch;
+    if (metadata.architecture && metadata.architecture !== expectedArch) return false;
+    if (metadata.os && metadata.os !== "linux") return false;
+    return true;
   }
 }
 

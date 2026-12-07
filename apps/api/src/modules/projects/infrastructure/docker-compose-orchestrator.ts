@@ -248,6 +248,53 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
   }
 
   /**
+   * Metadados/labels da imagem, para validar reuso por fingerprint.
+   * Nunca lê Config.Env. Retorna null quando não é possível comprovar.
+   */
+  async imageMetadata(reference: string): Promise<{
+    imageId: string;
+    labels: Record<string, string>;
+    architecture: string | null;
+    os: string | null;
+  } | null> {
+    if (!reference || reference.startsWith("sha256")) return null;
+    try {
+      const { stdout } = await execFile(
+        "docker",
+        [
+          "image",
+          "inspect",
+          "--format",
+          "{{.Id}}|{{.Os}}|{{.Architecture}}|{{json .Config.Labels}}",
+          reference,
+        ],
+        { timeout: 10_000 },
+      );
+      const [imageId, os, architecture, labelsJson] = stdout.trim().split("|");
+      if (!/^sha256:[a-f0-9]{64}$/i.test(imageId ?? "")) return null;
+      let labels: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse(labelsJson || "{}") as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof value === "string") labels[key] = value;
+          }
+        }
+      } catch {
+        labels = {};
+      }
+      return {
+        imageId,
+        labels,
+        architecture: architecture || null,
+        os: os || null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * ID da imagem que o CONTAINER está realmente executando.
    *
    * Diferente de `imageId` (que resolve uma tag), isto lê `.Image` do

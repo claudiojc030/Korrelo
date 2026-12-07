@@ -363,3 +363,76 @@ describe("requisito de memória do build (política única)", () => {
     });
   });
 });
+
+describe("preflight por fase (V3)", () => {
+  beforeEach(() => {
+    mockedRunCommand.mockReset();
+    mockedRunCommand.mockImplementation(async (command: string) => {
+      if (command === "df") {
+        return result({
+          stdout:
+            "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/sda1 50000000 25000000 25000000 50% /\n",
+        });
+      }
+      return result();
+    });
+  });
+
+  function service(memAvailableMb = 2181) {
+    return new ResourcePreflightService(
+      safeHostResourceProvider({
+        memAvailableMb,
+        containerMemoryUsageMb: 311,
+      }),
+    );
+  }
+
+  it("staging usa pico e não reserva build; legado continua bloqueando", async () => {
+    const legacy = await service().check({
+      productionLimitMb: 1757,
+      productionContainerName: "korrelo-mesatta-8452004c",
+      stagingReservationMb: 600,
+      dockerReachable: true,
+    });
+    expect(legacy.ok).toBe(false);
+    expect(legacy.metrics.requiredHostMemoryMb).toBe(2302);
+
+    const phased = await service().check({
+      phase: "staging",
+      productionLimitMb: 1757,
+      productionContainerName: "korrelo-mesatta-8452004c",
+      stagingReservationMb: 600,
+      productionPeakMb: 803,
+      dockerReachable: true,
+    });
+    expect(phased.ok).toBe(true);
+    expect(phased.metrics.requiredHostMemoryMb).toBe(1348);
+    expect(phased.metrics.productionGrowthReserveMb).toBe(492);
+  });
+
+  it("build por fase não reserva staging", async () => {
+    const build = await service().check({
+      phase: "build",
+      productionLimitMb: 1757,
+      productionContainerName: "korrelo-mesatta-8452004c",
+      stagingReservationMb: 0,
+      productionPeakMb: 803,
+      dockerReachable: true,
+    });
+    expect(build.ok).toBe(true);
+    expect(build.metrics.requiredHostMemoryMb).toBe(1280);
+  });
+
+  it("sem pico, fase staging cai no fallback conservador", async () => {
+    const phased = await service().check({
+      phase: "staging",
+      productionLimitMb: 1757,
+      productionContainerName: "korrelo-mesatta-8452004c",
+      stagingReservationMb: 600,
+      productionPeakMb: null,
+      dockerReachable: true,
+    });
+    expect(phased.ok).toBe(false);
+    expect(phased.metrics.requiredHostMemoryMb).toBe(2302);
+  });
+});

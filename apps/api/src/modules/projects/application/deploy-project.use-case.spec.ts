@@ -120,6 +120,10 @@ class FakeOrchestrator {
   async imageId(): Promise<string | null> {
     return SEQUENTIAL_IMAGE_ID;
   }
+  imageMetadataResult: any = null;
+  async imageMetadata(): Promise<any> {
+    return this.imageMetadataResult;
+  }
   stagingImageId: string | null = SEQUENTIAL_IMAGE_ID;
   productionImageId: string | null = SEQUENTIAL_IMAGE_ID;
   containerImageCalls = 0;
@@ -417,6 +421,7 @@ describe("DeployProjectUseCase (Wave 2)", () => {
 
   beforeEach(() => {
     orchestrator.stagingCalls = 0;
+    orchestrator.imageMetadataResult = null;
     orchestrator.promoteCalls = 0;
     orchestrator.buildCalls = 0;
     orchestrator.startStagingCalls = 0;
@@ -1489,6 +1494,37 @@ describe("DeployProjectUseCase (Wave 2)", () => {
       expect(orchestrator.containerImageCalls).toBeGreaterThanOrEqual(2);
       // staging health + production health: ID correto NÃO substitui health.
       expect(healthChecker.ports).toHaveLength(2);
+    } finally {
+      delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    }
+  });
+
+  it("V3: segundo deploy do mesmo commit reutiliza imagem e pula build", async () => {
+    process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+    try {
+      await useCase.executeJob(makeJob());
+      const config = orchestrator.promoteConfigs[0];
+      const fingerprint = config.buildFingerprint;
+      expect(fingerprint).toMatch(/^[a-f0-9]{64}$/);
+      expect(config.imageTag).toContain(fingerprint.slice(0, 12));
+
+      orchestrator.imageMetadataResult = {
+        imageId: SEQUENTIAL_IMAGE_ID,
+        labels: {
+          "korrelo.projectId": projectRepository.project!.id,
+          "korrelo.commitSha": "aaaaaaabbbbb",
+          "korrelo.buildFingerprint": fingerprint,
+        },
+        architecture: process.arch === "x64" ? "amd64" : process.arch,
+        os: "linux",
+      };
+      orchestrator.buildCalls = 0;
+      orchestrator.startStagingCalls = 0;
+
+      await useCase.executeJob(makeJob());
+
+      expect(orchestrator.buildCalls).toBe(0);
+      expect(orchestrator.startStagingCalls).toBe(1);
     } finally {
       delete process.env.KORRELO_SEQUENTIAL_BUILD;
     }

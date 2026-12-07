@@ -196,4 +196,17 @@ describe("DockerComposeFileBuilder (Wave 2)", () => {
 
     expect(stagingBlock).not.toContain(".env.korrelo.staging");
   });
+
+  it("a imagem recebe labels de projeto/commit/fingerprint para reuso seguro", () => {
+    const compose = builder.build(
+      baseConfig({ buildFingerprint: "f".repeat(64) }),
+      "Node.js",
+    );
+    expect(compose).toContain("    build:");
+    expect(compose).toContain("      context: .");
+    expect(compose).toContain('        korrelo.projectId: "1234abcd-0000-0000-0000-000000000000"');
+    expect(compose).toContain('        korrelo.commitSha: "abc123def4567890"');
+    expect(compose).toContain(`        korrelo.buildFingerprint: "${"f".repeat(64)}"`);
+    expect(compose.match(/korrelo\.buildFingerprint/g)).toHaveLength(2);
+  });
 });

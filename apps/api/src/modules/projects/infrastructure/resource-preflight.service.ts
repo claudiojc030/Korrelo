@@ -20,6 +20,11 @@ import {
   computeAdaptiveBuildMemoryRequirement,
   type AdaptiveMemoryResult,
 } from "../domain/adaptive-memory";
+import {
+  computeDeployPhaseMemoryMb,
+  type DeployPhase,
+} from "../domain/deploy-phase-memory";
+import { readContainerCgroupPeakMb } from "../../monitoring/infrastructure/container-cgroup-peak";
 import { ResourceHistoryService } from "./resource-history.service";
 
 /**
@@ -53,6 +58,12 @@ export interface PreflightMetrics {
   productionLimitMb: number;
   /** Consumo ATUAL da produção em MB (null = não foi possível medir). */
   productionUsageMb: number | null;
+  /** Pico medido da produção em MB (null = sem medição confiável). */
+  productionPeakMb: number | null;
+  /** Reserva de crescimento da produção usada nesta fase. */
+  productionGrowthReserveMb: number;
+  /** Fase avaliada (null = política legada de build). */
+  phase: DeployPhase | null;
   /** Requisito final de MemAvailable (mesma política da espera do job). */
   requiredHostMemoryMb: number;
   /** Memória que o container de teste vai reservar. */
@@ -139,6 +150,10 @@ export class ResourcePreflightService {
     productionLimitMb?: number;
     /** Container de produção cujo consumo atual é medido (somente leitura). */
     productionContainerName?: string | null;
+    /** Fase do pipeline. Sem fase, mantém a política legada de build. */
+    phase?: DeployPhase;
+    /** Pico já medido (testes). undefined = mede; null = sem medição. */
+    productionPeakMb?: number | null;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
     log?: (message: string) => void;
@@ -164,6 +179,12 @@ export class ResourcePreflightService {
       // Consumo ATUAL da produção: MemAvailable já o desconta. Só o que
       // ainda pode crescer (headroom) precisa continuar livre.
       const productionUsageMb = await this.measureProductionUsageMb(options.productionContainerName);
+      const productionPeakMb =
+        options.productionPeakMb !== undefined
+          ? options.productionPeakMb
+          : options.phase
+            ? await this.measureProductionPeakMb(options.productionContainerName)
+            : null;
       // O provider pode não medir disco (ex.: provider legado devolvia null).
       // A espera NUNCA assume folga: mede pelo caminho `df -kP /` e, se ainda
       // assim for null, a política bloqueia (fail-closed).
@@ -173,14 +194,25 @@ export class ResourcePreflightService {
         measuredDiskMb === resources.diskAvailableMb
           ? resources
           : { ...resources, diskAvailableMb: measuredDiskMb };
-      const requirement = computeBuildMemoryRequirementMb({
-        hostFloorMb: thresholds.memAvailableMb,
-        buildRequirementMb,
-        safetyMarginMb: DEFAULT_BUILD_SAFETY_MARGIN_MB,
-        stagingReservationMb: options.stagingReservationMb ?? 0,
-        productionLimitMb: options.productionLimitMb ?? 0,
-        productionUsageMb,
-      });
+      const requirement = options.phase
+        ? computeDeployPhaseMemoryMb({
+            phase: options.phase,
+            hostFloorMb: thresholds.memAvailableMb,
+            buildRequirementMb,
+            safetyMarginMb: DEFAULT_BUILD_SAFETY_MARGIN_MB,
+            stagingReservationMb: options.stagingReservationMb ?? 0,
+            productionLimitMb: options.productionLimitMb ?? 0,
+            productionUsageMb,
+            productionPeakMb,
+          })
+        : computeBuildMemoryRequirementMb({
+            hostFloorMb: thresholds.memAvailableMb,
+            buildRequirementMb,
+            safetyMarginMb: DEFAULT_BUILD_SAFETY_MARGIN_MB,
+            stagingReservationMb: options.stagingReservationMb ?? 0,
+            productionLimitMb: options.productionLimitMb ?? 0,
+            productionUsageMb,
+          });
       const diskDecision = evaluateBuildDiskPolicy({
         freeMb: measuredDiskMb,
         explicitRequiredMb: options.requiredDiskMb,
@@ -253,6 +285,10 @@ export class ResourcePreflightService {
     productionUsageMb?: number | null;
     /** Container de produção cujo consumo é medido (somente leitura). */
     productionContainerName?: string | null;
+    /** Fase do pipeline. Sem fase, mantém a política legada de build. */
+    phase?: DeployPhase;
+    /** Pico já medido (testes). undefined = mede; null = sem medição. */
+    productionPeakMb?: number | null;
     /** Informa se o Docker responde (evita a sonda real - usado nos testes). */
     dockerReachable?: boolean;
   }): Promise<PreflightResult> {
@@ -302,6 +338,9 @@ export class ResourcePreflightService {
       productionReservedMb,
       productionLimitMb: params.productionLimitMb ?? 0,
       productionUsageMb: null,
+      productionPeakMb: null,
+      productionGrowthReserveMb: 0,
+      phase: params.phase ?? null,
       requiredHostMemoryMb: 0,
       stagingReservationMb,
       availableForBuildMb,
@@ -346,17 +385,39 @@ export class ResourcePreflightService {
       params.productionUsageMb !== undefined
         ? params.productionUsageMb
         : await this.measureProductionUsageMb(params.productionContainerName);
-    const requirement = computeBuildMemoryRequirementMb({
-      hostFloorMb: hostThresholds.memAvailableMb,
-      buildRequirementMb: requiredMemoryMb,
-      safetyMarginMb: DEFAULT_BUILD_SAFETY_MARGIN_MB,
-      stagingReservationMb,
-      productionLimitMb: params.productionLimitMb ?? 0,
-      productionUsageMb,
-    });
+    const productionPeakMb =
+      params.productionPeakMb !== undefined
+        ? params.productionPeakMb
+        : params.phase
+          ? await this.measureProductionPeakMb(params.productionContainerName)
+          : null;
+    const phaseRequirement = params.phase
+      ? computeDeployPhaseMemoryMb({
+          phase: params.phase,
+          hostFloorMb: hostThresholds.memAvailableMb,
+          buildRequirementMb: requiredMemoryMb,
+          safetyMarginMb: DEFAULT_BUILD_SAFETY_MARGIN_MB,
+          stagingReservationMb,
+          productionLimitMb: params.productionLimitMb ?? 0,
+          productionUsageMb,
+          productionPeakMb,
+        })
+      : null;
+    const requirement = phaseRequirement
+      ? phaseRequirement
+      : computeBuildMemoryRequirementMb({
+          hostFloorMb: hostThresholds.memAvailableMb,
+          buildRequirementMb: requiredMemoryMb,
+          safetyMarginMb: DEFAULT_BUILD_SAFETY_MARGIN_MB,
+          stagingReservationMb,
+          productionLimitMb: params.productionLimitMb ?? 0,
+          productionUsageMb,
+        });
     const memRequiredMb = requirement.requiredMb;
     metrics.requiredHostMemoryMb = memRequiredMb;
     metrics.productionUsageMb = productionUsageMb;
+    metrics.productionPeakMb = productionPeakMb;
+    metrics.productionGrowthReserveMb = phaseRequirement?.productionGrowthReserveMb ?? 0;
     metrics.productionLimitMb = params.productionLimitMb ?? 0;
     // FASE B - SOMBRA: calcula o que a reserva adaptativa pediria com o
     // histórico já coletado. O resultado é apenas informativo; a decisão
@@ -386,7 +447,7 @@ export class ResourcePreflightService {
       return { ok: false, reason: "Docker não respondeu", metrics };
     }
 
-    if (availableForBuildMb < requiredMemoryMb) {
+    if ((!params.phase || params.phase === "build") && availableForBuildMb < requiredMemoryMb) {
       return {
         ok: false,
         reason:
@@ -457,6 +518,45 @@ export class ResourcePreflightService {
     if (!measure) return null;
     try {
       return await measure.call(this.resourceProvider, [containerName]);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Pico real do container de produção.
+   *
+   * Reusa o leitor de cgroup já existente (`container-cgroup-peak`). Primeiro
+   * tenta a leitura ao vivo; se indisponível, usa o histórico já coletado.
+   * null = nenhuma medição confiável; o cálculo cai no fallback conservador.
+   */
+  private async measureProductionPeakMb(containerName?: string | null): Promise<number | null> {
+    if (!containerName) return null;
+    try {
+      const inspected = await runCommand(
+        "docker",
+        ["inspect", "--format", "{{.Id}}|{{.State.Pid}}", containerName],
+        { timeoutMs: 5_000 },
+      );
+      if (!inspected.timedOut && inspected.exitCode === 0) {
+        const [containerId, pidRaw] = inspected.stdout.trim().split("|");
+        const pid = Number.parseInt(pidRaw ?? "", 10);
+        const peak = await readContainerCgroupPeakMb(
+          { pid: Number.isInteger(pid) ? pid : null, containerId: containerId ?? null },
+          { timeoutMs: 500 },
+        );
+        if (peak !== null) return peak;
+      }
+    } catch {
+      // Cai para o histórico.
+    }
+
+    try {
+      const summary = this.resourceHistory?.summary(containerName)?.container ?? null;
+      const candidates = [summary?.cgroupPeakMb, summary?.sampledPeakMb].filter(
+        (value): value is number => typeof value === "number" && Number.isFinite(value),
+      );
+      return candidates.length > 0 ? Math.max(...candidates) : null;
     } catch {
       return null;
     }

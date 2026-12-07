@@ -45,6 +45,7 @@ export const KORRELO_EPHEMERAL_LABEL = "korrelo.ephemeral";
 export const KORRELO_PROJECT_LABEL = "korrelo.projectId";
 export const KORRELO_DEPLOY_JOB_LABEL = "korrelo.deployJobId";
 export const KORRELO_COMMIT_LABEL = "korrelo.commitSha";
+export const KORRELO_BUILD_FINGERPRINT_LABEL = "korrelo.buildFingerprint";
 
 /**
  * V8 (motor JS do Node) decide sozinho o tamanho do heap baseado na RAM
@@ -130,6 +131,20 @@ export class DockerComposeFileBuilder {
 
     const stagingLabels = [`      ${KORRELO_EPHEMERAL_LABEL}: "true"`, ...labels];
 
+    // Labels da IMAGEM (não do container): provam projeto, commit e inputs
+    // exatos do build. O reuso só aceita imagem cujo fingerprint bate.
+    const buildBlock =
+      config.buildFingerprint && config.projectId && config.commitSha
+        ? [
+            "    build:",
+            "      context: .",
+            "      labels:",
+            `        ${KORRELO_PROJECT_LABEL}: "${escapeYamlValue(config.projectId)}"`,
+            `        ${KORRELO_COMMIT_LABEL}: "${escapeYamlValue(config.commitSha)}"`,
+            `        ${KORRELO_BUILD_FINGERPRINT_LABEL}: "${escapeYamlValue(config.buildFingerprint)}"`,
+          ]
+        : ["    build: ."];
+
     const healthcheckBlock = this.buildHealthcheckBlock(config, stackLanguage);
     const stagingHealthcheckBlock = this.buildHealthcheckBlock(config, stackLanguage);    const memswapBlock = this.buildMemswapBlock(config.memoryLimitMb, config.memswapLimitMb);
     const stagingMemswapBlock = this.buildMemswapBlock(stagingMemoryLimit, config.memswapLimitMb);
@@ -143,7 +158,7 @@ export class DockerComposeFileBuilder {
     const lines = [
       "services:",
       "  app:",
-      "    build: .",
+      ...buildBlock,
       ...(imageLine ? [imageLine] : []),
       `    container_name: ${config.containerName}`,
       "    restart: unless-stopped",
@@ -173,7 +188,7 @@ export class DockerComposeFileBuilder {
       // mesma imagem/contexto de build do "app", porta e nome à parte, pra
       // validar antes de tocar na versão em produção.
       "  app_staging:",
-      "    build: .",
+      ...buildBlock,
       ...(imageLine ? [imageLine] : []),
       `    container_name: ${config.staging.containerName}`,
       // SEM política de restart: staging é temporário. Com "unless-stopped",

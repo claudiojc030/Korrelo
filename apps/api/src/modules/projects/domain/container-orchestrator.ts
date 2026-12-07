@@ -80,6 +80,11 @@ export interface DeployConfig {
   hostPort: number;
   containerPort: number;
   memoryLimitMb: number;
+  /**
+   * Fingerprint dos inputs de build (commit + Dockerfile + .dockerignore +
+   * configuração da stack). Vai como label da imagem para validar reuso.
+   */
+  buildFingerprint?: string;
   databases: DatabaseServiceConfig[];
   // Deploy sem downtime: builda e testa numa instância de teste (porta e
   // container à parte) ANTES de mexer na versão em produção. Ver
