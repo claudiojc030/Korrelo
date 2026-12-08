@@ -450,15 +450,14 @@ describe("DeployQueueService (fila global)", () => {
     expect(current?.stage).toBe("waiting-resources");
   });
 
-  it("projeto sequencial SEM SHA completo continua no preflight legacy", async () => {
+  it("projeto sequencial com SHA CURTO falha fechado antes do preflight", async () => {
     process.env.KORRELO_SEQUENTIAL_PROJECTS = "proj-a";
     const repo = new InMemoryDeployJobRepository();
     const preflight = new FakePreflight();
     const deploy = new FakeDeployProject();
-    deploy.stagingLimitMb = 768;
     const queue = buildQueue(repo, preflight, deploy);
 
-    await queue.enqueue({
+    const { job } = await queue.enqueue({
       projectId: "proj-a",
       commitSha: "b7a74222",
       branch: "main",
@@ -466,9 +465,33 @@ describe("DeployQueueService (fila global)", () => {
     });
     await queue.processNextJob();
 
-    expect(preflight.lastParams?.stagingReservationMb).toBe(768);
-    const stats = await queue.getStats();
-    expect((stats.lastPreflight as Record<string, unknown>).deployStrategy).toBe("legacy");
+    expect(preflight.lastParams).toBeNull();
+    expect(deploy.executed).toEqual([]);
+    const current = await repo.findById(job.id);
+    expect(current?.status).toBe("failed");
+    expect(current?.errorMessage).toMatch(/SHA completo de 40 caracteres/);
+  });
+
+  it("projeto sequencial SEM commit falha fechado antes do preflight", async () => {
+    process.env.KORRELO_SEQUENTIAL_PROJECTS = "proj-a";
+    const repo = new InMemoryDeployJobRepository();
+    const preflight = new FakePreflight();
+    const deploy = new FakeDeployProject();
+    const queue = buildQueue(repo, preflight, deploy);
+
+    const { job } = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: null,
+      branch: "main",
+      trigger: "manual",
+    });
+    await queue.processNextJob();
+
+    expect(preflight.lastParams).toBeNull();
+    expect(deploy.executed).toEqual([]);
+    const current = await repo.findById(job.id);
+    expect(current?.status).toBe("failed");
+    expect(current?.errorMessage).toMatch(/SHA completo de 40 caracteres/);
   });
 
   it("projeto fora da allowlist permanece legacy mesmo com SHA completo", async () => {
@@ -657,7 +680,7 @@ describe("DeployQueueService (fila global)", () => {
     expect(staging.job.trigger).toBe("staging");
   });
 
-  it("retry manual preserva o gatilho original", async () => {
+  it("retry manual preserva o gatilho original e o SHA fixado", async () => {
     const repo = new InMemoryDeployJobRepository();
     const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
     (queue as unknown as { kick: () => void }).kick = () => undefined;
@@ -665,7 +688,7 @@ describe("DeployQueueService (fila global)", () => {
     const failed = new DeployJob(
       "job-retry-trigger",
       "proj-a",
-      "sha-1",
+      "b7a7422248ebab6f746da9e605cec7d1c96003c1",
       "main",
       "manual",
       "failed",
@@ -688,6 +711,7 @@ describe("DeployQueueService (fila global)", () => {
 
     const retried = await queue.retry("job-retry-trigger");
     expect(retried?.job.trigger).toBe("manual");
+    expect(retried?.job.commitSha).toBe("b7a7422248ebab6f746da9e605cec7d1c96003c1");
   });
 
   it("retry manual abre NOVA janela de recursos sem perder o histórico", async () => {

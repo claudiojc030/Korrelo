@@ -691,6 +691,41 @@ describe("Projects flow (e2e)", () => {
       expect(fs.existsSync(path.join(tempWorkspaceDir, `${projectId}-secrets`, ".env.korrelo"))).toBe(true);
     });
 
+    it("fluxo do painel: resolve o HEAD e envia o MESMO SHA no deploy", async () => {
+      // Espelha o DeployButton: GET /deploy-commit e depois POST /deploy com o
+      // commit resolvido. O job na fila tem que carregar exatamente esse SHA.
+      const created = await request(app.getHttpServer())
+        .post("/projects")
+        .set("Cookie", [authCookieHeader()])
+        .send({ name: "Projeto SHA Fixo", repoUrl: "https://github.com/exemplo/sha-fixo.git" });
+      const fixedProjectId = created.body.id;
+
+      await request(app.getHttpServer())
+        .post(`/projects/${fixedProjectId}/import`)
+        .set("Cookie", [authCookieHeader()]);
+
+      const head = await request(app.getHttpServer())
+        .get(`/projects/${fixedProjectId}/deploy-commit`)
+        .set("Cookie", [authCookieHeader()]);
+      expect(head.status).toBe(200);
+      expect(head.body.commitSha).toBe("b7a7422248ebab6f746da9e605cec7d1c96003c1");
+
+      const res = await request(app.getHttpServer())
+        .post(`/projects/${fixedProjectId}/deploy`)
+        .set("Cookie", [authCookieHeader()])
+        .send({ commit: head.body.commitSha });
+      expect(res.status).toBe(202);
+
+      const jobs = await request(app.getHttpServer())
+        .get(`/deploy-jobs?projectId=${fixedProjectId}`)
+        .set("Cookie", [authCookieHeader()]);
+      const job = jobs.body.find((entry: { id: string }) => entry.id === res.body.jobId);
+      expect(job.commitSha).toBe(head.body.commitSha);
+
+      const deployResult = await waitForDeployResult(app, fixedProjectId, authCookieHeader());
+      expect(deployResult.status).toBe("success");
+    });
+
     it("respeita um Dockerfile já versionado no repositório, sem sobrescrever com o gerado", async () => {
       const projectWorkspace = path.join(tempWorkspaceDir, projectId);
       const customDockerfile = "FROM node:20-alpine\n# customizado pelo dono do projeto\n";

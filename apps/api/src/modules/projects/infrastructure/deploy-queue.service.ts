@@ -11,7 +11,10 @@ import type { AdaptiveMemoryResult } from "../domain/adaptive-memory";
 import { WorkerLock } from "./worker-lock";
 import { ResourcePreflightService } from "./resource-preflight.service";
 import { DeployProjectUseCase } from "../application/deploy-project.use-case";
-import { isSequentialDeployCandidate } from "../application/sequential-deploy.enablement";
+import {
+  isSequentialBuildEnabledForProject,
+  isSequentialDeployCandidate,
+} from "../application/sequential-deploy.enablement";
 import { PROJECT_REPOSITORY, type ProjectRepository } from "../domain/project.repository";
 
 /**
@@ -741,6 +744,26 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
       this.logger.warn(
         `[deploy] não foi possível estimar a reserva de memória do projeto ${job.projectId}: ${(error as Error).message}`,
       );
+    }
+
+    // Jobs antigos/manuais sem SHA válido não podem cair silenciosamente no
+    // legacy quando o projeto está autorizado ao pipeline sequencial. Falha
+    // explícita antes de qualquer preflight/build; o operador cria um novo
+    // deploy (que resolve o SHA no controller) ou refaz o job com SHA fixado.
+    if (
+      isSequentialBuildEnabledForProject(job.projectId) &&
+      !/^[a-f0-9]{40}$/i.test((job.commitSha ?? "").trim())
+    ) {
+      await this.jobRepository.save(
+        job.withError(
+          "O pipeline sequencial exige um SHA completo de 40 caracteres fixado, mas este job " +
+            "não tem um commit válido. Crie um novo deploy pelo painel para resolver o HEAD " +
+            "da branch antes da fila.",
+        ),
+      );
+      this.resourceAttempts.delete(job.id);
+      this.resourceWaitUntil.delete(job.id);
+      return;
     }
 
     // ESTRATÉGIA AUTORIZADA ANTES DO PREFLIGHT.
