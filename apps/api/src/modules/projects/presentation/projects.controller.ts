@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query, Res, BadRequestException } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query, Res, BadRequestException, ServiceUnavailableException } from "@nestjs/common";
 import type { Response } from "express";
 import { ListProjectsUseCase } from "../application/list-projects.use-case";
 import { GetProjectUseCase } from "../application/get-project.use-case";
@@ -53,14 +53,30 @@ import { ReconcileProjectStateUseCase } from "../application/reconcile-project-s
 
 /**
  * Commit opcional na solicitação: se informado, precisa ser SHA completo e
- * fica imutável no job (nunca muda durante a fila). Ausente preserva o
- * comportamento antigo (resolvido no início da execução).
+ * fica imutável no job (nunca muda durante a fila). Ausente é resolvido para
+ * o HEAD da branch ANTES do enqueue (ver requireResolvedCommit).
  */
 function parseRequestedCommit(raw: string | undefined | null): string | null {
   const value = (raw ?? "").trim().toLowerCase();
   if (!value) return null;
   if (!/^[a-f0-9]{40}$/.test(value)) {
     throw new BadRequestException("commit precisa ser um SHA completo de 40 caracteres.");
+  }
+  return value;
+}
+
+/**
+ * O commit do job manual é SEMPRE um SHA completo fixado antes da fila.
+ * Quando o painel não envia um commit explícito, o HEAD da branch é resolvido
+ * agora (nunca no meio do build). Falha explícita em vez de enfileirar null.
+ */
+function requireResolvedCommit(raw: string | null | undefined): string {
+  const value = (raw ?? "").trim().toLowerCase();
+  if (!/^[a-f0-9]{40}$/.test(value)) {
+    throw new ServiceUnavailableException(
+      "Não foi possível fixar o SHA completo da branch de deploy agora. " +
+        "Tente novamente ou informe o SHA completo manualmente.",
+    );
   }
   return value;
 }
@@ -310,10 +326,14 @@ export class ProjectsController {
     // status) depois que a resposta chegasse no fim.
     //
     // Wave 2: o deploy entra na FILA GLOBAL (um por vez na VPS inteira) e o
-    // worker executa depois. O commit pode ser FIXADO na solicitação; quando
-    // não é informado, o comportamento antigo é preservado (resolvido no run).
-    const commitSha = parseRequestedCommit(body?.commit);
+    // worker executa depois. O commit é SEMPRE fixado antes da fila: se o
+    // painel não enviar um SHA explícito (ex.: deploy após salvar env vars),
+    // resolvemos o HEAD da branch agora. O job nunca nasce com commit nulo.
     const project = await this.getProject.execute(id);
+    const requestedCommit = parseRequestedCommit(body?.commit);
+    const commitSha = requestedCommit
+      ? requestedCommit
+      : requireResolvedCommit((await this.resolveDeployCommit.execute(project.id)).commitSha);
     const { job, created, deferred } = await this.deployQueue.enqueue({
       projectId: project.id,
       commitSha,
@@ -352,8 +372,11 @@ export class ProjectsController {
   @Post(":id/deploy-staging")
   @HttpCode(202)
   async deployStagingOnly(@Param("id") id: string, @Body() body?: { commit?: string }) {
-    const commitSha = parseRequestedCommit(body?.commit);
     const project = await this.getProject.execute(id);
+    const requestedCommit = parseRequestedCommit(body?.commit);
+    const commitSha = requestedCommit
+      ? requestedCommit
+      : requireResolvedCommit((await this.resolveDeployCommit.execute(project.id)).commitSha);
     const { job, created } = await this.deployQueue.enqueue({
       projectId: project.id,
       commitSha,

@@ -223,6 +223,10 @@ class FakeRepositoryCloner {
     return { hash: "abc1234", message: "fake commit (teste)" };
   }
 
+  async resolveBranchHead(): Promise<string> {
+    return "b7a7422248ebab6f746da9e605cec7d1c96003c1";
+  }
+
   // Wave 2: o deploy usa o commit exato do job.
   async prepareCommit(
     _repoUrl: string,
@@ -660,6 +664,15 @@ describe("Projects flow (e2e)", () => {
 
       const deployResult = await waitForDeployResult(app, projectId, authCookieHeader());
       expect(deployResult.status).toBe("success");
+
+      // Deploy manual sem commit no body: o controller resolveu o HEAD e o job
+      // foi persistido com SHA completo, nunca com null.
+      const jobs = await request(app.getHttpServer())
+        .get(`/deploy-jobs?projectId=${projectId}`)
+        .set("Cookie", [authCookieHeader()]);
+      expect(jobs.body.some((job: { commitSha: string | null }) =>
+        job.commitSha === "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      )).toBe(true);
 
       const project = await request(app.getHttpServer())
         .get(`/projects/${projectId}`)

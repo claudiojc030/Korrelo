@@ -5,12 +5,22 @@ import { ProjectsController } from "./projects.controller";
  * criado e se ele ficou adiado pelo drain. Antes, a resposta era sempre
  * `{ ok: true }` e um clique engolido por job pausado parecia sucesso.
  */
+const FULL_SHA = "b7a7422248ebab6f746da9e605cec7d1c96003c1";
+
 describe("POST /projects/:id/deploy — resposta 202", () => {
-  function callDeploy(enqueueResult: unknown) {
+  function makeContext(enqueueResult: unknown, resolvedSha = FULL_SHA) {
+    const enqueue = jest.fn(async () => enqueueResult);
+    const resolve = jest.fn(async () => ({ commitSha: resolvedSha }));
     const context = {
       getProject: { execute: async () => ({ id: "proj-1", deployBranch: "master" }) },
-      deployQueue: { enqueue: async () => enqueueResult },
+      deployQueue: { enqueue },
+      resolveDeployCommit: { execute: resolve },
     };
+    return { context, enqueue, resolve };
+  }
+
+  function callDeploy(enqueueResult: unknown) {
+    const { context } = makeContext(enqueueResult);
     return ProjectsController.prototype.deploy.call(context as never, "proj-1");
   }
 
@@ -47,5 +57,76 @@ describe("POST /projects/:id/deploy — resposta 202", () => {
     });
     expect(body.deferred).toBe(true);
     expect(body.created).toBe(true);
+  });
+
+  it("usa o SHA explícito sem consultar a branch", async () => {
+    const { context, enqueue, resolve } = makeContext({
+      job: { id: "job-explicit", status: "queued" },
+      created: true,
+    });
+    const sha = "a".repeat(40);
+
+    await ProjectsController.prototype.deploy.call(
+      context as never,
+      "proj-1",
+      { commit: sha },
+    );
+
+    expect(resolve).not.toHaveBeenCalled();
+    expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ commitSha: sha }));
+  });
+
+  it("resolve o HEAD da branch antes de enfileirar quando o commit não é enviado", async () => {
+    const { context, enqueue, resolve } = makeContext({
+      job: { id: "job-resolved", status: "queued" },
+      created: true,
+    });
+
+    await ProjectsController.prototype.deploy.call(context as never, "proj-1");
+
+    expect(resolve).toHaveBeenCalledWith("proj-1");
+    expect(enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ commitSha: FULL_SHA, trigger: "manual" }),
+    );
+  });
+
+  it("recusa SHA inválido sem enfileirar", async () => {
+    const { context, enqueue } = makeContext({
+      job: { id: "job-invalid", status: "queued" },
+      created: true,
+    });
+
+    await expect(
+      ProjectsController.prototype.deploy.call(context as never, "proj-1", {
+        commit: "abc123",
+      }),
+    ).rejects.toThrow(/SHA completo de 40 caracteres/);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it("falha fechado quando o HEAD da branch não pôde ser resolvido", async () => {
+    const { context, enqueue } = makeContext(
+      { job: { id: "job-nope", status: "queued" }, created: true },
+      "",
+    );
+
+    await expect(
+      ProjectsController.prototype.deploy.call(context as never, "proj-1"),
+    ).rejects.toThrow(/Não foi possível fixar o SHA completo/);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it("staging-only sem commit também fixa o SHA antes da fila", async () => {
+    const { context, enqueue, resolve } = makeContext({
+      job: { id: "job-staging", status: "queued" },
+      created: true,
+    });
+
+    await ProjectsController.prototype.deployStagingOnly.call(context as never, "proj-1");
+
+    expect(resolve).toHaveBeenCalledWith("proj-1");
+    expect(enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ commitSha: FULL_SHA, trigger: "staging" }),
+    );
   });
 });

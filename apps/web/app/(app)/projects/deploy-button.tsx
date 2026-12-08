@@ -51,24 +51,25 @@ export function DeployButton({ projectId, onDeployed }: { projectId: string; onD
     return FULL_SHA.test(value) ? value : "";
   }
 
+  async function resolveLatestCommit(): Promise<{ branch: string; commitSha: string; shortSha: string }> {
+    const res = await apiFetch(`/projects/${projectId}/deploy-commit`, { method: "GET" });
+    if (!res.ok) {
+      const body: unknown = await res.json().catch(() => ({}));
+      throw new Error(translateApiError(t, body, t.projects.deployError));
+    }
+    const body = (await res.json()) as { branch: string; commitSha: string; shortSha: string };
+    setCommit(body.commitSha);
+    setDiscovered(body);
+    setPreview(null);
+    return body;
+  }
+
   async function handleDiscoverCommit() {
     setDiscovering(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await apiFetch(`/projects/${projectId}/deploy-commit`, { method: "GET" });
-      if (!res.ok) {
-        const body: unknown = await res.json().catch(() => ({}));
-        throw new Error(translateApiError(t, body, t.projects.deployError));
-      }
-      const body = (await res.json()) as {
-        branch: string;
-        commitSha: string;
-        shortSha: string;
-      };
-      setCommit(body.commitSha);
-      setDiscovered(body);
-      setPreview(null);
+      await resolveLatestCommit();
     } catch (err) {
       setError(err instanceof Error ? err.message : t.projects.unknownError);
     } finally {
@@ -79,17 +80,16 @@ export function DeployButton({ projectId, onDeployed }: { projectId: string; onD
   async function handlePreview() {
     setError(null);
     setNotice(null);
-    const sha = normalizedCommit();
+    let sha = normalizedCommit();
     if (sha === "") {
       setError(t.projectDetail.deployInvalidCommit);
       return;
     }
-    if (!sha) {
-      setError(t.projectDetail.deployPreviewCommitRequired);
-      return;
-    }
     setPreviewing(true);
     try {
+      if (!sha) {
+        sha = (await resolveLatestCommit()).commitSha;
+      }
       const res = await apiFetch(
         `/projects/${projectId}/deploy-dry-run?commit=${encodeURIComponent(sha)}`,
         { method: "GET" },
@@ -111,14 +111,13 @@ export function DeployButton({ projectId, onDeployed }: { projectId: string; onD
     setError(null);
     setNotice(null);
     try {
-      const sha = normalizedCommit();
+      let sha = normalizedCommit();
       if (sha === "") {
         setError(t.projectDetail.deployInvalidCommit);
         return;
       }
       if (!sha) {
-        setError(t.projectDetail.deployPreviewCommitRequired);
-        return;
+        sha = (await resolveLatestCommit()).commitSha;
       }
       const res = await apiFetch(`/projects/${projectId}/deploy`, {
         method: "POST",
