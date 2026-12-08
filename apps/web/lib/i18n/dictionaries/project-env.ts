@@ -8,8 +8,14 @@ export interface ProjectEnvDict {
   removeVarAriaLabel: string;
   addVarButton: string;
   saveError: string;
+  applyError: string;
   unknownError: string;
   saved: string;
+  applying: string;
+  applyPending: string;
+  applyPendingAction: string;
+  applyRetry: string;
+  applyFailed: string;
   pasteEnvButton: string;
   pasteEnvTitle: string;
   pasteEnvDescription: string;
@@ -30,8 +36,14 @@ export const projectEnvEn: ProjectEnvDict = {
   removeVarAriaLabel: "Remove variable",
   addVarButton: "Add variable",
   saveError: "Failed to save.",
+  applyError: "Failed to apply the environment to the container.",
   unknownError: "Unknown error",
-  saved: "Saved and deployed.",
+  saved: "Saved and applied to the container.",
+  applying: "Applying to the container...",
+  applyPending: "Saved. Application pending.",
+  applyPendingAction: "Apply pending",
+  applyRetry: "Try applying again",
+  applyFailed: "Failed to apply the environment.",
   pasteEnvButton: "Paste a whole .env",
   pasteEnvTitle: "Paste a whole .env",
   pasteEnvDescription: "Paste the full contents of a .env file (KEY=value, one per line). Comments and blank lines are ignored; matching keys get updated, new ones are added below. Click Save afterwards for it to take effect.",
@@ -52,8 +64,14 @@ export const projectEnvPt: ProjectEnvDict = {
   removeVarAriaLabel: "Remover variável",
   addVarButton: "Adicionar variável",
   saveError: "Falha ao salvar.",
+  applyError: "Falha ao aplicar o ambiente ao container.",
   unknownError: "Erro desconhecido",
-  saved: "Salvo e implantado.",
+  saved: "Salvo e aplicado ao container.",
+  applying: "Aplicando ao container...",
+  applyPending: "Salvo. Aplicação pendente.",
+  applyPendingAction: "Aplicar pendente",
+  applyRetry: "Tentar aplicar de novo",
+  applyFailed: "Falha ao aplicar o ambiente.",
   pasteEnvButton: "Colar um .env inteiro",
   pasteEnvTitle: "Colar um .env inteiro",
   pasteEnvDescription: "Cole o conteúdo completo de um arquivo .env (CHAVE=valor, uma por linha). Comentários e linhas em branco são ignorados; chaves que já existem são atualizadas, as novas são adicionadas abaixo. Clica em Salvar depois pra valer.",

@@ -14,6 +14,8 @@ export interface DeployJobRepository {
   findByProjectAndCommit(projectId: string, commitSha: string): Promise<DeployJob | null>;
   findAllByStatus(status: DeployJobStatus): Promise<DeployJob[]>;
   findLatestByProject(projectId: string): Promise<DeployJob | null>;
+  /** Commit completo do último deploy de código concluído com sucesso. */
+  findLatestSuccessfulCommit(projectId: string): Promise<string | null>;
   findRecent(limit: number): Promise<DeployJob[]>;
   countByStatus(status: DeployJobStatus): Promise<number>;
 }

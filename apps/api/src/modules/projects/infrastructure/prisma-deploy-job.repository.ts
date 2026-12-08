@@ -92,6 +92,22 @@ export class PrismaDeployJobRepository implements DeployJobRepository {
     return row ? this.toDomain(row) : null;
   }
 
+  async findLatestSuccessfulCommit(projectId: string): Promise<string | null> {
+    const row = await this.prisma.deployJob.findFirst({
+      where: {
+        projectId,
+        status: "succeeded",
+        commitSha: { not: null },
+        // staging-only valida um commit mas NÃO o promove: não serve como
+        // referência do código que está em produção.
+        trigger: { not: "staging" },
+      },
+      orderBy: { createdAt: "desc" },
+      select: { commitSha: true },
+    });
+    return row?.commitSha ?? null;
+  }
+
   async findRecent(limit: number): Promise<DeployJob[]> {
     const rows = await this.prisma.deployJob.findMany({
       orderBy: { createdAt: "desc" },

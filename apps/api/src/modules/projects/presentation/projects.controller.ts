@@ -8,6 +8,7 @@ import { ImportProjectUseCase } from "../application/import-project.use-case";
 import { DeleteProjectUseCase } from "../application/delete-project.use-case";
 import { ListEnvVarsUseCase } from "../application/list-env-vars.use-case";
 import { SetEnvVarsUseCase } from "../application/set-env-vars.use-case";
+import { ProjectEnvApplyUseCase } from "../application/project-env-apply.use-case";
 import { GetProjectDiskUsageUseCase } from "../application/get-project-disk-usage.use-case";
 import { PreviewProjectDeployUseCase } from "../application/preview-project-deploy.use-case";
 import { ResolveDeployCommitUseCase } from "../application/resolve-deploy-commit.use-case";
@@ -93,6 +94,7 @@ export class ProjectsController {
     private readonly deleteProject: DeleteProjectUseCase,
     private readonly listEnvVars: ListEnvVarsUseCase,
     private readonly setEnvVars: SetEnvVarsUseCase,
+    private readonly projectEnvApply: ProjectEnvApplyUseCase,
     private readonly getProjectDiskUsage: GetProjectDiskUsageUseCase,
     private readonly previewProjectDeploy: PreviewProjectDeployUseCase,
     private readonly resolveDeployCommit: ResolveDeployCommitUseCase,
@@ -168,6 +170,22 @@ export class ProjectsController {
   @Put(":id/env")
   setEnv(@Param("id") id: string, @Body() dto: SetEnvVarsDto) {
     return this.setEnvVars.execute(id, dto.vars);
+  }
+
+  /** Estado da configuração em relação ao container (sem expor valores). */
+  @Get(":id/env/status")
+  envStatus(@Param("id") id: string) {
+    return this.projectEnvApply.status(id);
+  }
+
+  /**
+   * Aplica o ambiente salvo no container SEM exigir commit novo. Usa o último
+   * commit já em produção; a imagem existente é reutilizada pelo pipeline.
+   */
+  @Post(":id/env/apply")
+  @HttpCode(202)
+  applyEnv(@Param("id") id: string) {
+    return this.projectEnvApply.apply(id);
   }
 
   @Patch(":id/settings")

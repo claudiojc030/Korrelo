@@ -79,6 +79,10 @@ import {
 } from "../domain/staging-isolation";
 import { resolveProjectRuntimeIsolation } from "../domain/project-isolation";
 import { verifyProductionImage } from "./post-promotion-image-verifier";
+import {
+  computeEnvFingerprint,
+  EnvApplyStateStore,
+} from "../infrastructure/env-apply-state.store";
 
 const HEALTH_CHECK_TIMEOUT_MS = 30_000;
 
@@ -205,6 +209,12 @@ export class DeployProjectUseCase {
     @Optional()
     @Inject(SequentialDeployRunner)
     private readonly sequentialRunner: SequentialDeployRunner | null = null,
+    /**
+     * Marcador do ambiente comprovadamente aplicado. Opcional para não quebrar
+     * construções diretas em testes; no módulo real é injetado.
+     */
+    @Optional()
+    private readonly envApplyState: EnvApplyStateStore | null = null,
   ) {}
 
   async executeJob(job: DeployJob): Promise<void> {
@@ -1006,6 +1016,24 @@ export class DeployProjectUseCase {
         );
       }
 
+      // O ambiente só é considerado APLICADO depois de promoção + health +
+      // compose estável. Grava apenas o hash, nunca os valores.
+      if (!stagingOnly && this.envApplyState) {
+        try {
+          await this.envApplyState.write(project.id, {
+            fingerprint: envFiles.fingerprint,
+            jobId: job.id,
+            appliedAt: new Date().toISOString(),
+          });
+        } catch (error) {
+          this.deployLogger.warn(
+            "complete",
+            context,
+            `ambiente aplicado, mas o marcador não pôde ser gravado: ${(error as Error).message}`,
+          );
+        }
+      }
+
       // ------------------------------------------------------------------
       // 8. sucesso
       // ------------------------------------------------------------------
@@ -1373,7 +1401,7 @@ export class DeployProjectUseCase {
    */
   private async writeEnvFile(
     project: Project,
-  ): Promise<{ envFilePath: string; stagingEnvFilePath: string | null }> {
+  ): Promise<{ envFilePath: string; stagingEnvFilePath: string | null; fingerprint: string }> {
     const secretsDir = getProjectSecretsDir(project.id);
     const secretsPath = getProjectSecretsPath(project.id);
     const stagingSecretsPath = getProjectStagingSecretsPath(project.id);
@@ -1435,7 +1463,7 @@ export class DeployProjectUseCase {
       // best effort
     }
 
-    return { envFilePath: secretsPath, stagingEnvFilePath };
+    return { envFilePath: secretsPath, stagingEnvFilePath, fingerprint: computeEnvFingerprint(productionVars) };
   }
 
   /**

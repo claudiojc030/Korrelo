@@ -55,6 +55,9 @@ class FakeJobRepository implements DeployJobRepository {
   async findLatestByProject(): Promise<DeployJob | null> {
     return null;
   }
+  async findLatestSuccessfulCommit(): Promise<string | null> {
+    return null;
+  }
   async findRecent(): Promise<DeployJob[]> {
     return [];
   }

@@ -6,6 +6,17 @@ import type { EnvVar } from "../domain/env-var.entity";
 
 const KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+export interface SetEnvVarsResult {
+  vars: EnvVar[];
+  changed: boolean;
+}
+
+function sameVars(current: EnvVar[], next: EnvVarInput[]): boolean {
+  if (current.length !== next.length) return false;
+  const byKey = new Map(current.map((entry) => [entry.key, entry.value]));
+  return next.every((entry) => byKey.get(entry.key) === entry.value);
+}
+
 @Injectable()
 export class SetEnvVarsUseCase {
   constructor(
@@ -13,7 +24,7 @@ export class SetEnvVarsUseCase {
     @Inject(PROJECT_REPOSITORY) private readonly projectRepository: ProjectRepository,
   ) {}
 
-  async execute(projectId: string, vars: EnvVarInput[]): Promise<EnvVar[]> {
+  async execute(projectId: string, vars: EnvVarInput[]): Promise<SetEnvVarsResult> {
     const project = await this.projectRepository.findById(projectId);
     if (!project) {
       throw new NotFoundException(apiError("PROJECT_NOT_FOUND", `Projeto ${projectId} não encontrado`));
@@ -35,6 +46,12 @@ export class SetEnvVarsUseCase {
       seenKeys.add(v.key);
     }
 
-    return this.repository.replaceAll(projectId, vars);
+    const current = await this.repository.findByProjectId(projectId);
+    if (sameVars(current, vars)) {
+      return { vars: current, changed: false };
+    }
+
+    const stored = await this.repository.replaceAll(projectId, vars);
+    return { vars: stored, changed: true };
   }
 }

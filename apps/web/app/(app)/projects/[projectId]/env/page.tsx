@@ -13,6 +13,14 @@ interface EnvRow {
   value: string;
 }
 
+type EnvApplyStatus = "applied" | "queued" | "running" | "pending" | "failed";
+
+interface EnvApplyState {
+  status: EnvApplyStatus;
+  jobId: string | null;
+  error: string | null;
+}
+
 export default function EnvVarsPage(props: { params: Promise<{ projectId: string }> }) {
   const params = use(props.params);
   const { t } = useTranslation();
@@ -22,6 +30,8 @@ export default function EnvVarsPage(props: { params: Promise<{ projectId: string
   const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [applyStatus, setApplyStatus] = useState<EnvApplyStatus>("applied");
+  const [applyError, setApplyError] = useState<string | null>(null);
   const [revealAll, setRevealAll] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
 
@@ -32,6 +42,38 @@ export default function EnvVarsPage(props: { params: Promise<{ projectId: string
       .catch(() => setRows([{ key: "", value: "" }]))
       .finally(() => setLoading(false));
   }, [params.projectId]);
+
+  useEffect(() => {
+    apiFetch(`/projects/${params.projectId}/env/status`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: EnvApplyState | null) => {
+        if (!data) return;
+        setApplyStatus(data.status);
+        setApplyError(data.status === "failed" ? data.error : null);
+        setSaved(data.status === "applied");
+      })
+      .catch(() => undefined);
+  }, [params.projectId]);
+
+  useEffect(() => {
+    if (applyStatus !== "queued" && applyStatus !== "running") return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      apiFetch(`/projects/${params.projectId}/env/status`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: EnvApplyState | null) => {
+          if (cancelled || !data) return;
+          setApplyStatus(data.status);
+          setApplyError(data.status === "failed" ? data.error : null);
+          setSaved(data.status === "applied");
+        })
+        .catch(() => undefined);
+    }, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [applyStatus, params.projectId]);
 
   function updateRow(index: number, field: keyof EnvRow, value: string) {
     setRows((prev) => prev.map((row, i) => (i === index ? { ...row, [field]: value } : row)));
@@ -69,6 +111,26 @@ export default function EnvVarsPage(props: { params: Promise<{ projectId: string
     setSaved(false);
   }
 
+  async function applyEnvironment() {
+    setDeploying(true);
+    setApplyError(null);
+    try {
+      const res = await apiFetch(`/projects/${params.projectId}/env/apply`, { method: "POST" });
+      const body = (await res.json().catch(() => ({}))) as EnvApplyState | { message?: string };
+      if (!res.ok) {
+        throw new Error(translateApiError(t, body, t.projectEnv.applyError));
+      }
+      const state = body as EnvApplyState;
+      setApplyStatus(state.status);
+      setApplyError(state.status === "failed" ? state.error : null);
+      setSaved(state.status === "applied");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.projectEnv.unknownError);
+    } finally {
+      setDeploying(false);
+    }
+  }
+
   async function handleSave() {
     setSaving(true);
     setError(null);
@@ -80,19 +142,17 @@ export default function EnvVarsPage(props: { params: Promise<{ projectId: string
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ vars }),
       });
+      const body = (await res.json().catch(() => ({}))) as { vars?: EnvRow[]; message?: string };
       if (!res.ok) {
-        const body: unknown = await res.json().catch(() => ({}));
         throw new Error(translateApiError(t, body, t.projectEnv.saveError));
       }
+      if (body.vars) setRows(body.vars.length > 0 ? body.vars : [{ key: "", value: "" }]);
       setSaving(false);
 
-      setDeploying(true);
-      const deployRes = await apiFetch(`/projects/${params.projectId}/deploy`, { method: "POST" });
-      if (!deployRes.ok) {
-        const body: unknown = await deployRes.json().catch(() => ({}));
-        throw new Error(translateApiError(t, body, t.projects.deployError));
-      }
-      setSaved(true);
+      // Mesmo sem mudança local, pode haver uma configuração pendente de uma
+      // tentativa anterior. O endpoint só enfileira se o hash realmente
+      // divergir do que está comprovadamente aplicado.
+      await applyEnvironment();
     } catch (err) {
       setError(err instanceof Error ? err.message : t.projectEnv.unknownError);
     } finally {
@@ -201,16 +261,38 @@ export default function EnvVarsPage(props: { params: Promise<{ projectId: string
 
       {error && <p className="mt-3 text-[13px] text-destructive">{error}</p>}
 
-      <div className="mt-4 flex items-center gap-3">
+      <div className="mt-4 flex flex-wrap items-center gap-3">
         <button
           onClick={handleSave}
           disabled={saving || deploying}
           className="inline-flex items-center gap-2 rounded-md bg-accent px-4 py-2 text-[13px] font-semibold text-accent-foreground transition-opacity hover:opacity-90 disabled:opacity-60"
         >
           {saving || deploying ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} strokeWidth={1.75} />}
-          {deploying ? t.projects.deploying : t.common.save}
+          {deploying ? t.projectEnv.applying : t.common.save}
         </button>
+        {(applyStatus === "pending" || applyStatus === "failed") && (
+          <button
+            onClick={applyEnvironment}
+            disabled={deploying || saving}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-2 text-[12.5px] font-medium text-foreground hover:border-accent disabled:opacity-60"
+          >
+            {deploying ? <Loader2 size={13} className="animate-spin" /> : null}
+            {applyStatus === "failed" ? t.projectEnv.applyRetry : t.projectEnv.applyPendingAction}
+          </button>
+        )}
         {saved && <span className="text-[12.5px] text-accent">{t.projectEnv.saved}</span>}
+        {(applyStatus === "queued" || applyStatus === "running") && (
+          <span className="inline-flex items-center gap-1.5 text-[12.5px] text-muted-foreground">
+            <Loader2 size={13} className="animate-spin" />
+            {t.projectEnv.applying}
+          </span>
+        )}
+        {applyStatus === "pending" && !saved && (
+          <span className="text-[12.5px] text-muted-foreground">{t.projectEnv.applyPending}</span>
+        )}
+        {applyStatus === "failed" && (
+          <span className="text-[12.5px] text-destructive">{applyError ?? t.projectEnv.applyFailed}</span>
+        )}
       </div>
 
       {pasteOpen && (

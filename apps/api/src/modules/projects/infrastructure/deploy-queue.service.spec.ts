@@ -66,6 +66,19 @@ class InMemoryDeployJobRepository implements DeployJobRepository {
     return [...this.jobs.values()].filter((job) => job.projectId === projectId).pop() ?? null;
   }
 
+  async findLatestSuccessfulCommit(projectId: string): Promise<string | null> {
+    const succeeded = [...this.jobs.values()]
+      .filter(
+        (job) =>
+          job.projectId === projectId &&
+          job.status === "succeeded" &&
+          job.commitSha &&
+          job.trigger !== "staging",
+      )
+      .pop();
+    return succeeded?.commitSha ?? null;
+  }
+
   async findRecent(limit: number): Promise<DeployJob[]> {
     return [...this.jobs.values()].slice(-limit);
   }
@@ -259,6 +272,56 @@ describe("DeployQueueService (fila global)", () => {
     expect(second.created).toBe(false);
     expect(second.job.id).toBe(first.job.id);
     expect(repo.jobs.size).toBe(1);
+  });
+
+  it("force reaplica o MESMO commit sem perder a idempotência normal", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    (queue as unknown as { kick: () => void }).kick = () => undefined;
+    const commit = "b7a7422248ebab6f746da9e605cec7d1c96003c1";
+    const completed = new DeployJob(
+      "job-config-anterior",
+      "proj-a",
+      commit,
+      "main",
+      "manual",
+      "succeeded",
+      0,
+      "complete",
+      null,
+      "",
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      new Date(),
+      new Date(),
+      new Date(),
+    );
+    await repo.save(completed);
+
+    const normal = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: commit,
+      branch: "main",
+      trigger: "manual",
+    });
+    const forced = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: commit,
+      branch: "main",
+      trigger: "manual",
+      force: true,
+    });
+
+    expect(normal.created).toBe(false);
+    expect(forced.created).toBe(true);
+    expect(forced.job.id).toBe("job-config-anterior");
+    expect(forced.job.status).toBe("queued");
+    expect(forced.job.commitSha).toBe(commit);
   });
 
   it("pushes seguidos se COALESCEM: o job na fila do commit antigo é cancelado", async () => {

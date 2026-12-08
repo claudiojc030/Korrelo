@@ -22,6 +22,7 @@ import {
 import { DeleteProjectUseCase } from "./application/delete-project.use-case";
 import { ListEnvVarsUseCase } from "./application/list-env-vars.use-case";
 import { SetEnvVarsUseCase } from "./application/set-env-vars.use-case";
+import { ProjectEnvApplyUseCase } from "./application/project-env-apply.use-case";
 import { GetProjectDiskUsageUseCase } from "./application/get-project-disk-usage.use-case";
 import { ProvisionDatabaseUseCase } from "./application/provision-database.use-case";
 import { DeprovisionDatabaseUseCase } from "./application/deprovision-database.use-case";
@@ -121,6 +122,7 @@ import { SequentialDeployRunner } from "./application/sequential-deploy.runner";
 import { ResolveDeployCommitUseCase } from "./application/resolve-deploy-commit.use-case";
 import { inspectContainerTruth } from "./infrastructure/docker-container-inspector";
 import { DeployLogger } from "./infrastructure/deploy-logger";
+import { EnvApplyStateStore } from "./infrastructure/env-apply-state.store";
 import { StagingCleanupService } from "./infrastructure/staging-cleanup.service";
 import { RuntimeReconciliationService } from "./infrastructure/runtime-reconciliation.service";
 import { ImageGcAuditService } from "./infrastructure/image-gc-audit.service";
@@ -182,6 +184,8 @@ import {
     DeleteProjectUseCase,
     ListEnvVarsUseCase,
     SetEnvVarsUseCase,
+    ProjectEnvApplyUseCase,
+    EnvApplyStateStore,
     GetProjectDiskUsageUseCase,
     ProvisionDatabaseUseCase,
     DeprovisionDatabaseUseCase,

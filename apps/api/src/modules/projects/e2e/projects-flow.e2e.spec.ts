@@ -475,6 +475,14 @@ describe("Projects flow (e2e)", () => {
         .set("Cookie", [authCookieHeader()])
         .send({ vars: [{ key: "API_KEY", value: "segredo-123" }] });
       expect(setRes.status).toBe(200);
+      expect(setRes.body.changed).toBe(true);
+
+      const sameRes = await request(app.getHttpServer())
+        .put(`/projects/${projectId}/env`)
+        .set("Cookie", [authCookieHeader()])
+        .send({ vars: [{ key: "API_KEY", value: "segredo-123" }] });
+      expect(sameRes.status).toBe(200);
+      expect(sameRes.body.changed).toBe(false);
 
       const getRes = await request(app.getHttpServer())
         .get(`/projects/${projectId}/env`)

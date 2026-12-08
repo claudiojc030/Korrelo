@@ -273,6 +273,9 @@ class FakeDeployJobRepository {
   async findLatestByProject(): Promise<DeployJob | null> {
     return null;
   }
+  async findLatestSuccessfulCommit(): Promise<string | null> {
+    return null;
+  }
   async findRecent(): Promise<DeployJob[]> {
     return [];
   }
@@ -341,6 +344,16 @@ class FakeEnvVarRepository {
   }
 }
 
+class FakeEnvApplyState {
+  writes: any[] = [];
+  async read(): Promise<any | null> {
+    return null;
+  }
+  async write(projectId: string, marker: any): Promise<void> {
+    this.writes.push({ projectId, ...marker });
+  }
+}
+
 describe("DeployProjectUseCase (Wave 2)", () => {
   let tempWorkspaceDir: string;
   let useCase: any;
@@ -358,6 +371,7 @@ describe("DeployProjectUseCase (Wave 2)", () => {
   const imageGcAudit = new FakeImageGcAudit();
   const deployLock = { held: true, isHeldByMe(): boolean { return this.held; } };
   const selfUpdateState = { running: false, isRunning(): boolean { return this.running; } };
+  const envApplyState = new FakeEnvApplyState();
   /** Porta alocada seguinte (a de produção vem antes da do staging). */
   let nextPort = 3200;
 
@@ -412,6 +426,7 @@ describe("DeployProjectUseCase (Wave 2)", () => {
       // Pipeline sequencial: mesmo preflight e fake orchestrator; a flag
       // controla se ele é usado em cada teste.
       new SequentialDeployRunner(orchestrator as any, preflight as any),
+      envApplyState as any,
     );
   });
 
@@ -421,6 +436,7 @@ describe("DeployProjectUseCase (Wave 2)", () => {
 
   beforeEach(() => {
     orchestrator.stagingCalls = 0;
+    envApplyState.writes = [];
     orchestrator.imageMetadataResult = null;
     orchestrator.promoteCalls = 0;
     orchestrator.buildCalls = 0;
@@ -559,6 +575,9 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     // rollback); a nova imagem é a atual.
     expect(projectRepository.project?.previousImage).toBe("korrelo-x:commit-antiga");
     expect(projectRepository.project?.currentImage).toContain("commit-aaaaaaabbbbb");
+    // Marcador do ambiente só existe depois de promoção + health confirmados.
+    expect(envApplyState.writes).toHaveLength(1);
+    expect(envApplyState.writes[0].fingerprint).toMatch(/^[a-f0-9]{64}$/);
   });
 
   it("falha no staging: produção intacta, runtime NÃO vira 'failed' e staging é removido", async () => {
@@ -571,6 +590,8 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     expect(orchestrator.removeStagingCalls).toBe(1);
     expect(projectRepository.project?.status).not.toBe("failed");
     expect(projectRepository.project?.lastDeployStatus).toBe("failed");
+    // Falha antes da promoção NUNCA marca o ambiente como aplicado.
+    expect(envApplyState.writes).toEqual([]);
   });
 
   it("health do staging falha: captura estado/logs ANTES do cleanup (só do staging)", async () => {
