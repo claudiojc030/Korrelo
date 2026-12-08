@@ -214,6 +214,16 @@ export interface ContainerOrchestrator {
   imageId?(reference: string): Promise<string | null>;
   /** ID da imagem que o CONTAINER está executando; null se indisponível. */
   containerImageId?(containerName: string): Promise<string | null>;
+  /**
+   * Metadados/labels da imagem (sem Config.Env) para validar identidade de
+   * reuso. Retorna null quando não é possível comprovar.
+   */
+  imageMetadata?(reference: string): Promise<{
+    imageId: string;
+    labels: Record<string, string>;
+    architecture: string | null;
+    os: string | null;
+  } | null>;
   // Só chamado depois que a instância de teste passou no health check. Recria
   // o serviço "app" de verdade reaproveitando a imagem já buildada (rápido,
   // não é um build novo) - esse é o único momento em que a versão em produção

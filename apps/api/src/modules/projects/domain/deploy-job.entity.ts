@@ -375,7 +375,10 @@ export class DeployJob {
       this.imageTag,
       this.buildDurationMs,
       this.deployDurationMs,
-      this.createdAt,
+      // Reexecução é uma NOVA atividade: a UI/status precisa ordenar por ela,
+      // não pelo pedido original (senão uma falha nova aparece atrás de um
+      // erro antigo). O id e o histórico de tentativas continuam os mesmos.
+      new Date(),
       null,
       null,
     );

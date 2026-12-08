@@ -228,7 +228,7 @@ export class DeployProjectUseCase {
     // promovendo automaticamente quando o staging passa.
     const stagingOnly = job.trigger === "staging";
 
-    const project = await this.repository.findById(job.projectId);
+    let project = await this.repository.findById(job.projectId);
     if (!project) {
       throw new NotFoundException(apiError("PROJECT_NOT_FOUND", `Projeto ${job.projectId} não encontrado`));
     }
@@ -251,6 +251,12 @@ export class DeployProjectUseCase {
     }
 
     const stack = JSON.parse(project.detectedStack) as DetectedStack;
+    if (!stagingOnly) {
+      // O Docker é a fonte da verdade do que está em produção. Antes de
+      // decidir reuso/rollback, reconcilia uma referência antiga do banco com
+      // a imagem REAL do container - somente com identidade comprovada.
+      project = await this.reconcileSequentialProductionImage(project, context);
+    }
     const projectPath = getProjectWorkspacePath(project.id);
     let deployRecord = await this.deployRecordRepository.save(DeployRecord.start(project.id, job.trigger));
 
@@ -1644,6 +1650,133 @@ export class DeployProjectUseCase {
       "sem snapshot/estável; rollback usará o compose do job (configuração atual)",
     );
     return config;
+  }
+
+  /**
+   * Reconcilia a referência de imagem do Core com a imagem que o container de
+   * produção REALMENTE executa.
+   *
+   * Só age em projeto com pipeline sequencial, com container comprovadamente
+   * em execução (`inspectProductionContainer` já valida referência ↔ image ID).
+   * Evidências exigidas:
+   *  - referência pertence ao repositório do projeto e é tag `commit-*`;
+   *  - prefixo do commit bate com o último deploy de código bem-sucedido;
+   *  - se a imagem tiver labels, elas não podem conflitar com projeto/commit/
+   *    fingerprint;
+   *  - se `imageMetadata` existir, o ID da tag tem que ser o ID em execução.
+   *
+   * A gravação é ADOÇÃO OBSERVADA (o que o Docker provou), nunca invenção.
+   */
+  private async reconcileSequentialProductionImage(
+    project: Project,
+    context: { deployJobId: string; projectId: string; commitSha: string | null },
+  ): Promise<Project> {
+    if (!project.currentImage || !project.containerName) return project;
+    if (!isSequentialBuildEnabledForProject(project.id)) return project;
+
+    const state = await this.orchestrator.inspectProductionContainer(project.containerName);
+    if (state.kind !== "known" || !state.running) return project;
+
+    const actualReference = state.imageReference;
+    if (actualReference === project.currentImage) return project;
+
+    const expectedName = sanitizeContainerName(project.id, project.name);
+    const parsed = parseImageReference(actualReference);
+    if (!parsed || parsed.name !== expectedName) {
+      throw new DeployFailure(
+        `A imagem em produção ("${actualReference}") não pertence ao repositório deste projeto ` +
+          `("${expectedName}"). A referência no Core NÃO será corrigida por cópia de tag. ` +
+          "A produção não foi tocada.",
+        false,
+      );
+    }
+    const tagMatch = /^commit-([a-f0-9]{12})(?:-([a-f0-9]{12}))?$/i.exec(parsed.tag);
+    if (!tagMatch) {
+      throw new DeployFailure(
+        `A imagem em produção ("${actualReference}") não tem tag versionada commit-<sha>[-<fingerprint>]. ` +
+          "Identidade não comprovada; a produção não foi tocada.",
+        false,
+      );
+    }
+
+    const successfulCommit = await this.deployJobRepository.findLatestSuccessfulCommit(project.id);
+    const commitCandidates = [successfulCommit, context.commitSha].filter(
+      (value): value is string => Boolean(value),
+    );
+    if (
+      commitCandidates.length === 0 ||
+      !commitCandidates.some(
+        (value) => value.slice(0, 12).toLowerCase() === tagMatch[1].toLowerCase(),
+      )
+    ) {
+      throw new DeployFailure(
+        `A imagem em produção ("${actualReference}") não corresponde a um commit implantado com sucesso ` +
+          `(${successfulCommit ? successfulCommit.slice(0, 12) : "nenhum histórico"}; job ${String(
+            context.commitSha,
+          ).slice(0, 12)}). A referência do Core NÃO foi alterada; a produção não foi tocada.`,
+        false,
+      );
+    }
+
+    if (this.orchestrator.imageMetadata) {
+      const metadata = await this.orchestrator.imageMetadata(actualReference).catch(() => null);
+      if (metadata) {
+        if (normalizeImageId(metadata.imageId) !== normalizeImageId(state.imageId)) {
+          throw new DeployFailure(
+            `A tag em produção ("${actualReference}") resolve para uma imagem diferente da que o ` +
+              "container executa. Identidade não comprovada; a produção não foi tocada.",
+            false,
+          );
+        }
+        const labels = metadata.labels ?? {};
+        const labeledProject = labels["korrelo.projectId"];
+        const labeledCommit = labels["korrelo.commitSha"];
+        const labeledFingerprint = labels["korrelo.buildFingerprint"];
+        if (labeledProject && labeledProject !== project.id) {
+          throw new DeployFailure(
+            `A imagem em produção está rotulada para outro projeto (${labeledProject}). ` +
+              "A referência do Core NÃO foi alterada; a produção não foi tocada.",
+            false,
+          );
+        }
+        if (
+          labeledCommit &&
+          labeledCommit.slice(0, 12).toLowerCase() !== tagMatch[1].toLowerCase()
+        ) {
+          throw new DeployFailure(
+            "A label de commit da imagem em produção diverge da tag. Identidade não comprovada; " +
+              "a produção não foi tocada.",
+            false,
+          );
+        }
+        if (
+          tagMatch[2] &&
+          labeledFingerprint &&
+          labeledFingerprint.slice(0, 12).toLowerCase() !== tagMatch[2].toLowerCase()
+        ) {
+          throw new DeployFailure(
+            "A label de fingerprint da imagem em produção diverge da tag. Identidade não comprovada; " +
+              "a produção não foi tocada.",
+            false,
+          );
+        }
+      }
+    }
+
+    const reconciled = project.withImages(actualReference, project.previousImage);
+    const saved = await this.repository.save(reconciled);
+    this.deployLogger.log(
+      "fetching",
+      context,
+      "referência de imagem em produção reconciliada com o container real",
+      {
+        previousCoreImage: project.currentImage,
+        adoptedImage: actualReference,
+        containerId: state.containerId,
+        imageId: state.imageId,
+      },
+    );
+    return saved;
   }
 
   /**

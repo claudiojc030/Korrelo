@@ -274,7 +274,10 @@ class FakeDeployJobRepository {
     return null;
   }
   async findLatestSuccessfulCommit(): Promise<string | null> {
-    return null;
+    const candidates = [...this.jobs.values()]
+      .filter((job) => job.status === "succeeded" && job.commitSha && job.trigger !== "staging")
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return candidates[0]?.commitSha ?? null;
   }
   async findRecent(): Promise<DeployJob[]> {
     return [];
@@ -1546,6 +1549,159 @@ describe("DeployProjectUseCase (Wave 2)", () => {
 
       expect(orchestrator.buildCalls).toBe(0);
       expect(orchestrator.startStagingCalls).toBe(1);
+    } finally {
+      delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    }
+  });
+
+  it("V3: currentImage sem fingerprint é reconciliada com a tag real do container", async () => {
+    process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+    try {
+      const project = projectRepository.project!;
+      const imageName = `korrelo-meu-projeto-${project.id.slice(0, 8)}`;
+      const actual = `${imageName}:commit-aaaaaaabbbbb-123456789abc`;
+      projectRepository.project = project
+        .withDeployment(imageName, 3200)
+        .withImages(`${imageName}:commit-aaaaaaabbbbb`, project.previousImage);
+      const successful = DeployJobEntity.create({
+        projectId: project.id,
+        commitSha: "aaaaaaabbbbb",
+        branch: "main",
+        trigger: "manual",
+      }).withStatus("succeeded");
+      await deployJobRepository.save(successful);
+      orchestrator.defaultProductionState = {
+        kind: "known",
+        containerId: "cid-producao",
+        imageReference: actual,
+        imageId: SEQUENTIAL_IMAGE_ID,
+        running: true,
+      };
+
+      const reconciled = await (useCase as any).reconcileSequentialProductionImage(
+        projectRepository.project,
+        { deployJobId: "job-1", projectId: project.id, commitSha: "aaaaaaabbbbb" },
+      );
+
+      expect(reconciled.currentImage).toBe(actual);
+      expect(projectRepository.project?.currentImage).toBe(actual);
+      expect(orchestrator.buildCalls).toBe(0);
+    } finally {
+      delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    }
+  });
+
+  it("V3: tag real que não bate com o histórico NÃO é copiada para o Core", async () => {
+    process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+    try {
+      const project = projectRepository.project!;
+      const imageName = `korrelo-meu-projeto-${project.id.slice(0, 8)}`;
+      const actual = `${imageName}:commit-bbbbbbbbbbbb-123456789abc`;
+      projectRepository.project = project
+        .withDeployment(imageName, 3200)
+        .withImages(`${imageName}:commit-aaaaaaabbbbb`, project.previousImage);
+      orchestrator.defaultProductionState = {
+        kind: "known",
+        containerId: "cid-producao",
+        imageReference: actual,
+        imageId: SEQUENTIAL_IMAGE_ID,
+        running: true,
+      };
+
+      await expect(
+        (useCase as any).reconcileSequentialProductionImage(projectRepository.project, {
+          deployJobId: "job-1",
+          projectId: project.id,
+          commitSha: "aaaaaaabbbbb",
+        }),
+      ).rejects.toThrow(/não corresponde a um commit implantado com sucesso/);
+      expect(projectRepository.project?.currentImage).toBe(`${imageName}:commit-aaaaaaabbbbb`);
+    } finally {
+      delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    }
+  });
+
+  it("V3: label de outro projeto bloqueia adoção da imagem real", async () => {
+    process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+    try {
+      const project = projectRepository.project!;
+      const imageName = `korrelo-meu-projeto-${project.id.slice(0, 8)}`;
+      const actual = `${imageName}:commit-aaaaaaabbbbb-123456789abc`;
+      projectRepository.project = project
+        .withDeployment(imageName, 3200)
+        .withImages(`${imageName}:commit-aaaaaaabbbbb`, project.previousImage);
+      const successful = DeployJobEntity.create({
+        projectId: project.id,
+        commitSha: "aaaaaaabbbbb",
+        branch: "main",
+        trigger: "manual",
+      }).withStatus("succeeded");
+      await deployJobRepository.save(successful);
+      orchestrator.defaultProductionState = {
+        kind: "known",
+        containerId: "cid-producao",
+        imageReference: actual,
+        imageId: SEQUENTIAL_IMAGE_ID,
+        running: true,
+      };
+      orchestrator.imageMetadataResult = {
+        imageId: SEQUENTIAL_IMAGE_ID,
+        labels: { "korrelo.projectId": "outro-projeto" },
+        architecture: process.arch === "x64" ? "amd64" : process.arch,
+        os: "linux",
+      };
+
+      await expect(
+        (useCase as any).reconcileSequentialProductionImage(projectRepository.project, {
+          deployJobId: "job-1",
+          projectId: project.id,
+          commitSha: "aaaaaaabbbbb",
+        }),
+      ).rejects.toThrow(/rotulada para outro projeto/);
+      expect(projectRepository.project?.currentImage).toBe(`${imageName}:commit-aaaaaaabbbbb`);
+    } finally {
+      delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    }
+  });
+
+  it("V3: ID da tag divergente da imagem em execução bloqueia adoção", async () => {
+    process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+    try {
+      const project = projectRepository.project!;
+      const imageName = `korrelo-meu-projeto-${project.id.slice(0, 8)}`;
+      const actual = `${imageName}:commit-aaaaaaabbbbb-123456789abc`;
+      projectRepository.project = project
+        .withDeployment(imageName, 3200)
+        .withImages(`${imageName}:commit-aaaaaaabbbbb`, project.previousImage);
+      const successful = DeployJobEntity.create({
+        projectId: project.id,
+        commitSha: "aaaaaaabbbbb",
+        branch: "main",
+        trigger: "manual",
+      }).withStatus("succeeded");
+      await deployJobRepository.save(successful);
+      orchestrator.defaultProductionState = {
+        kind: "known",
+        containerId: "cid-producao",
+        imageReference: actual,
+        imageId: SEQUENTIAL_IMAGE_ID,
+        running: true,
+      };
+      orchestrator.imageMetadataResult = {
+        imageId: `sha256:${"8".repeat(64)}`,
+        labels: {},
+        architecture: process.arch === "x64" ? "amd64" : process.arch,
+        os: "linux",
+      };
+
+      await expect(
+        (useCase as any).reconcileSequentialProductionImage(projectRepository.project, {
+          deployJobId: "job-1",
+          projectId: project.id,
+          commitSha: "aaaaaaabbbbb",
+        }),
+      ).rejects.toThrow(/resolve para uma imagem diferente/);
+      expect(projectRepository.project?.currentImage).toBe(`${imageName}:commit-aaaaaaabbbbb`);
     } finally {
       delete process.env.KORRELO_SEQUENTIAL_BUILD;
     }

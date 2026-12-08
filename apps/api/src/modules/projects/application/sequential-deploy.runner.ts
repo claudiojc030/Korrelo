@@ -100,20 +100,34 @@ export class SequentialDeployRunner {
 
     const productionImage = input.productionImage ?? null;
     const reuseEnabled = input.imageReuseEnabled !== false;
-    const reusable = reuseEnabled && (await this.isReusableImage(input.config, reference));
-    if (!reusable && productionImage === reference) {
-      throw new SequentialDeployError(
-        "build",
-        `A imagem em produção (${reference}) existe, mas não pôde ser validada. ` +
-          "O deploy não vai sobrescrever a tag em uso.",
-      );
+    const metadata =
+      reuseEnabled && typeof this.orchestrator.imageMetadata === "function"
+        ? await this.orchestrator.imageMetadata(reference).catch(() => null)
+        : null;
+    let reused = reuseEnabled && this.isReusableMetadata(input.config, metadata);
+    let reuseReason: "labels" | "observed-id" | null = reused ? "labels" : null;
+    if (!reused && productionImage === reference) {
+      // A imagem ESTÁ em uso. Se as labels estiverem ausentes/parciais, ainda
+      // podemos reutilizá-la quando o Docker comprova que o container executa
+      // exatamente o ID dessa referência. NUNCA buildamos por cima da tag em
+      // uso nesse caso.
+      const observed = reuseEnabled && (await this.isObservedProductionImage(input, reference, metadata));
+      if (!observed) {
+        throw new SequentialDeployError(
+          "build",
+          `A imagem em produção (${reference}) existe, mas não pôde ser validada. ` +
+            "O deploy não vai sobrescrever a tag em uso.",
+        );
+      }
+      reused = true;
+      reuseReason = "observed-id";
     }
 
     let buildLog = "";
     let buildDurationMs = 0;
     let builtImageId: string | null = null;
 
-    if (reusable) {
+    if (reused) {
       builtImageId = await this.orchestrator.imageId(reference);
       if (!builtImageId) {
         throw new SequentialDeployError(
@@ -121,7 +135,11 @@ export class SequentialDeployRunner {
           "A imagem reutilizável desapareceu antes do staging; build não foi feito.",
         );
       }
-      input.log("Imagem do commit já existe e é reutilizável; build será pulado.");
+      input.log(
+        reuseReason === "observed-id"
+          ? "Imagem em produção validada pelo ID real do container; build será pulado."
+          : "Imagem do commit já existe e é reutilizável; build será pulado.",
+      );
     } else {
       // FASE 1 — build. Não reserva staging: ele ainda não existe.
       const buildWait = await this.preflight.waitForSafeHost({
@@ -218,14 +236,17 @@ export class SequentialDeployRunner {
     };
   }
 
-  /**
-   * Só reutiliza quando projeto + commit + fingerprint batem. A ausência de
-   * qualquer label (inclusive imagens antigas sem labels) força rebuild.
-   */
-  private async isReusableImage(config: DeployConfig, reference: string): Promise<boolean> {
+  /** Reuso por labels completas (prova máxima: projeto+commit+fingerprint). */
+  private isReusableMetadata(
+    config: DeployConfig,
+    metadata: {
+      imageId: string;
+      labels: Record<string, string>;
+      architecture: string | null;
+      os: string | null;
+    } | null,
+  ): boolean {
     if (!config.buildFingerprint || !config.projectId || !config.commitSha) return false;
-    if (typeof this.orchestrator.imageMetadata !== "function") return false;
-    const metadata = await this.orchestrator.imageMetadata(reference).catch(() => null);
     if (!metadata) return false;
     const labels = metadata.labels ?? {};
     if (labels["korrelo.projectId"] !== config.projectId) return false;
@@ -237,6 +258,64 @@ export class SequentialDeployRunner {
     if (metadata.os && metadata.os !== "linux") return false;
     return true;
   }
+
+  /**
+   * Fallback ESTRITO para imagem que JÁ está em produção com labels ausentes
+   * (imagens antigas). Não constrói nem sobrescreve nada: exige que o ID da
+   * tag seja exatamente o ID que o container de produção executa, além da tag
+   * `commit-<sha>-<fingerprint>` bater com o job. Labels presentes que
+   * conflitem com projeto/commit/fingerprint bloqueiam o reuso.
+   */
+  private async isObservedProductionImage(
+    input: SequentialPrepareInput,
+    reference: string,
+    metadata: {
+      imageId: string;
+      labels: Record<string, string>;
+      architecture: string | null;
+      os: string | null;
+    } | null,
+  ): Promise<boolean> {
+    const config = input.config;
+    if (!metadata || !config.buildFingerprint || !config.projectId || !config.commitSha) return false;
+    if (!/^sha256:[a-f0-9]{64}$/i.test(metadata.imageId)) return false;
+    if (!input.productionContainerName) return false;
+    if (typeof this.orchestrator.containerImageId !== "function") return false;
+
+    const separator = reference.lastIndexOf(":");
+    const tag = separator > 0 ? reference.slice(separator + 1) : "";
+    const match = /^commit-([a-f0-9]{12})(?:-([a-f0-9]{12}))?$/i.exec(tag);
+    if (!match) return false;
+    if (match[1].toLowerCase() !== config.commitSha.slice(0, 12).toLowerCase()) return false;
+    if (
+      match[2] &&
+      match[2].toLowerCase() !== config.buildFingerprint.slice(0, 12).toLowerCase()
+    ) {
+      return false;
+    }
+
+    const labels = metadata.labels ?? {};
+    const labeledProject = labels["korrelo.projectId"];
+    const labeledCommit = labels["korrelo.commitSha"];
+    const labeledFingerprint = labels["korrelo.buildFingerprint"];
+    if (labeledProject && labeledProject !== config.projectId) return false;
+    if (labeledCommit && labeledCommit !== config.commitSha) return false;
+    if (labeledFingerprint && labeledFingerprint !== config.buildFingerprint) return false;
+
+    const expectedArch = process.arch === "x64" ? "amd64" : process.arch;
+    if (metadata.architecture && metadata.architecture !== expectedArch) return false;
+    if (metadata.os && metadata.os !== "linux") return false;
+
+    const containerImageId = await this.orchestrator
+      .containerImageId(input.productionContainerName)
+      .catch(() => null);
+    if (!containerImageId) return false;
+    return normalizeImageId(containerImageId) === normalizeImageId(metadata.imageId);
+  }
+}
+
+function normalizeImageId(id: string): string {
+  return id.trim().replace(/^sha256:/i, "").toLowerCase();
 }
 
 /** Flag default OFF. Qualquer valor diferente de 1/true/yes mantém o fluxo antigo. */

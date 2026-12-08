@@ -297,9 +297,9 @@ describe("DeployQueueService (fila global)", () => {
       null,
       null,
       null,
-      new Date(),
-      new Date(),
-      new Date(),
+      new Date(0),
+      new Date(0),
+      new Date(0),
     );
     await repo.save(completed);
 
@@ -322,6 +322,8 @@ describe("DeployQueueService (fila global)", () => {
     expect(forced.job.id).toBe("job-config-anterior");
     expect(forced.job.status).toBe("queued");
     expect(forced.job.commitSha).toBe(commit);
+    // A reexecução vira a atividade mais recente (UI/status não mostra erro antigo).
+    expect(forced.job.createdAt.getTime()).toBeGreaterThan(completed.createdAt.getTime());
   });
 
   it("pushes seguidos se COALESCEM: o job na fila do commit antigo é cancelado", async () => {

@@ -182,6 +182,78 @@ describe("SequentialDeployRunner", () => {
     expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
   });
 
+  it("imagem igual à de produção sem labels reutiliza quando o ID do container comprova", async () => {
+    const fingerprint = "f".repeat(64);
+    const reference = `korrelo-mesatta-8452004c:commit-${"a".repeat(12)}-${fingerprint.slice(0, 12)}`;
+    const { runner, orchestrator } = harness({
+      metadata: {
+        imageId: IMAGE_ID,
+        labels: {},
+        architecture: process.arch === "x64" ? "amd64" : process.arch,
+        os: "linux",
+      },
+    });
+    const base = input();
+
+    const result = await runner.prepare({
+      ...base,
+      productionImage: reference,
+      config: { ...base.config, imageTag: reference.split(":")[1], buildFingerprint: fingerprint },
+    });
+
+    expect(result.imageId).toBe(IMAGE_ID);
+    expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
+    expect(orchestrator.startStaging).toHaveBeenCalledTimes(1);
+  });
+
+  it("imagem igual à de produção com ID do container divergente falha sem build", async () => {
+    const fingerprint = "f".repeat(64);
+    const reference = `korrelo-mesatta-8452004c:commit-${"a".repeat(12)}-${fingerprint.slice(0, 12)}`;
+    const { runner, orchestrator } = harness({
+      metadata: {
+        imageId: IMAGE_ID,
+        labels: {},
+        architecture: process.arch === "x64" ? "amd64" : process.arch,
+        os: "linux",
+      },
+      // A tag resolve para IMAGE_ID, mas o container executa outra imagem.
+      containerIds: [OTHER_ID],
+    });
+    const base = input();
+
+    await expect(
+      runner.prepare({
+        ...base,
+        productionImage: reference,
+        config: { ...base.config, imageTag: reference.split(":")[1], buildFingerprint: fingerprint },
+      }),
+    ).rejects.toMatchObject({ phase: "build" });
+    expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
+  });
+
+  it("labels conflitantes bloqueiam reuso mesmo com ID do container igual", async () => {
+    const fingerprint = "f".repeat(64);
+    const reference = `korrelo-mesatta-8452004c:commit-${"a".repeat(12)}-${fingerprint.slice(0, 12)}`;
+    const { runner, orchestrator } = harness({
+      metadata: {
+        imageId: IMAGE_ID,
+        labels: { "korrelo.projectId": "outro-projeto" },
+        architecture: process.arch === "x64" ? "amd64" : process.arch,
+        os: "linux",
+      },
+    });
+    const base = input();
+
+    await expect(
+      runner.prepare({
+        ...base,
+        productionImage: reference,
+        config: { ...base.config, imageTag: reference.split(":")[1], buildFingerprint: fingerprint },
+      }),
+    ).rejects.toMatchObject({ phase: "build" });
+    expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
+  });
+
   it("não builda quando o preflight da primeira fase reprova", async () => {
     const { runner, orchestrator } = harness({ waits: [{ safe: false }] });
 
