@@ -1,4 +1,4 @@
-import { Injectable, InternalServerErrorException, Logger } from "@nestjs/common";
+import { Inject, Injectable, InternalServerErrorException, Logger, Optional } from "@nestjs/common";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { apiError } from "../../../infrastructure/api-error";
@@ -14,6 +14,7 @@ import type {
 import { COMPOSE_FILENAME } from "../domain/container-orchestrator";
 import { readImageRetentionExtra } from "../domain/image-gc-planner";
 import { SHARED_NETWORK } from "./docker-compose-file-builder";
+import { IsolatedBuildKitBuilder } from "./isolated-buildkit-builder";
 
 const execFile = promisify(execFileCallback);
 
@@ -110,6 +111,12 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
   private buildKitSupport: boolean | null = null;
   private priorityTools: { nice: boolean; ionice: boolean } | null = null;
 
+  constructor(
+    @Optional()
+    @Inject(IsolatedBuildKitBuilder)
+    private readonly isolatedBuilder: IsolatedBuildKitBuilder | null = null,
+  ) {}
+
   /** Detecta (uma vez) se `nice`/`ionice` existem no host. */
   private async detectPriorityTools(): Promise<{ nice: boolean; ionice: boolean }> {
     if (this.priorityTools) return this.priorityTools;
@@ -173,6 +180,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
    */
   async buildCandidate(config: DeployConfig): Promise<string> {
     const imageTag = this.requireImageTag(config, "build");
+    const isolation = await this.isolatedBuildEnvironment();
     const build = await this.withLowPriority("docker", [
       "compose",
       ...this.composeFileArgs(config),
@@ -183,9 +191,12 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
       const { stdout, stderr } = await execFile(build.command, build.args, {
         cwd: config.projectPath,
         timeout: STAGING_TIMEOUT_MS,
-        env: this.composeEnvironment(imageTag),
+        env: this.composeEnvironment(imageTag, isolation.env),
       });
-      return combineOutput(stdout, stderr);
+      const builderNote = isolation.builderName
+        ? `[build] builder isolado: ${isolation.builderName}\n`
+        : "";
+      return builderNote + combineOutput(stdout, stderr);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new InternalServerErrorException(
@@ -316,6 +327,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
   async deployStaging(config: DeployConfig): Promise<string> {    // A tag NUNCA vem de default do compose nem de .env: é exigida aqui e
     // passada explicitamente (env vence .env do projeto e env do Core).
     const imageTag = this.requireImageTag(config, "staging");
+    const isolation = await this.isolatedBuildEnvironment();
     await this.ensureSharedNetwork();
     try {
       // execFile (não exec/shell): os argumentos vão direto pro processo, sem
@@ -348,7 +360,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
         // dependências + lint/typecheck do projeto.
         cwd: config.projectPath,
         timeout: STAGING_TIMEOUT_MS,
-        env: this.composeEnvironment(imageTag),
+        env: this.composeEnvironment(imageTag, isolation.env),
       });
       return combineOutput(stdout, stderr);
     } catch (error) {
@@ -370,6 +382,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
       // falhar por timeout, derrubando a produção no meio. Só rebuilda se a
       // imagem não existir (deploy sem staging, por exemplo).
       const imageExists = await this.imageExists(config);
+      const isolation = imageExists ? { env: {}, builderName: null } : await this.isolatedBuildEnvironment();
       const args = [
         "compose",
         ...this.composeFileArgs(config),
@@ -383,7 +396,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
       const { stdout, stderr } = await execFile("docker", args, {
         cwd: config.projectPath,
         timeout: PROMOTE_TIMEOUT_MS,
-        env: this.composeEnvironment(imageTag),
+        env: this.composeEnvironment(imageTag, isolation.env),
       });
       output = combineOutput(stdout, stderr);
     } catch (error) {
@@ -518,8 +531,34 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
    * `.env` do projeto escolhem a imagem. O resto do env é herdado porque o
    * Docker precisa de DOCKER_HOST/PATH.
    */
-  private composeEnvironment(imageTag: string): NodeJS.ProcessEnv {
-    return { ...process.env, KORRELO_IMAGE_TAG: imageTag };
+  private composeEnvironment(imageTag: string, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    return { ...process.env, KORRELO_IMAGE_TAG: imageTag, ...(extra ?? {}) };
+  }
+
+  /**
+   * Garante o builder isolado antes de qualquer comando que possa compilar.
+   * Em produção, ausência do builder é FALHA FECHADA: nunca cair no builder
+   * padrão do daemon que hospeda os containers comerciais.
+   */
+  private async isolatedBuildEnvironment(): Promise<{ env: NodeJS.ProcessEnv; builderName: string | null }> {
+    if (!this.isolatedBuilder) {
+      // Construções diretas em testes não injetam o builder. Em runtime real
+      // (Nest) ele é obrigatório; sem ele o build é recusado.
+      if (process.env.NODE_ENV === "test" || process.env.JEST_WORKER_ID) {
+        return { env: {}, builderName: null };
+      }
+      throw new Error(
+        "Builder BuildKit isolado indisponível. O build foi bloqueado para não usar o daemon de produção.",
+      );
+    }
+    const context = await this.isolatedBuilder.ensure();
+    return { env: context.env, builderName: context.builderName };
+  }
+
+  /** Cancela SOMENTE o builder isolado. Nunca produção/daemon. */
+  async cancelBuild(): Promise<unknown> {
+    if (!this.isolatedBuilder) return { cancelled: false, verified: false, detail: "builder não injetado" };
+    return this.isolatedBuilder.cancel("watchdog de recursos do build");
   }
 
   /**

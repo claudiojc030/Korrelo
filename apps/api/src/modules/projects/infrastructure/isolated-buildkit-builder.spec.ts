@@ -1,0 +1,170 @@
+import {
+  IsolatedBuildKitBuilder,
+  buildkitdConfigToml,
+  buildxCreateArgs,
+  buildxRemoveArgs,
+  builderContainerName,
+  readIsolatedBuildConfig,
+  type BuilderCommandRunner,
+} from "./isolated-buildkit-builder";
+
+const MEMORY_MB = 1536;
+const CPU_PERCENT = 80;
+const CONTAINER = builderContainerName(`korrelo-buildkit-v3-${MEMORY_MB}m-${CPU_PERCENT}p-1j`);
+
+class FakeDocker implements BuilderCommandRunner {
+  readonly calls: string[][] = [];
+  builderExists = false;
+  limitsCorrect = true;
+  removeBuilderFails = false;
+  builderContainerLingers = false;
+  private removed = false;
+
+  async run(
+    _command: string,
+    args: string[],
+    _options: { timeoutMs: number },
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+    this.calls.push(args);
+    const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "", timedOut: false });
+    const fail = (stderr = "falha simulada") => ({ exitCode: 1, stdout: "", stderr, timedOut: false });
+
+    if (args[0] === "buildx" && args[1] === "inspect" && args[2] === "--bootstrap") {
+      return ok();
+    }
+    if (args[0] === "buildx" && args[1] === "inspect") {
+      return this.builderExists ? ok() : fail("no builder");
+    }
+    if (args[0] === "buildx" && args[1] === "create") {
+      this.builderExists = true;
+      this.removed = false;
+      return ok();
+    }
+    if (args[0] === "buildx" && args[1] === "rm") {
+      if (this.removeBuilderFails) return fail("rm falhou");
+      this.builderExists = false;
+      this.removed = true;
+      return ok();
+    }
+    if (args[0] === "inspect" && args[1] === "--format") {
+      const memory = this.limitsCorrect ? MEMORY_MB * 1024 * 1024 : 1;
+      return ok(`${memory}|${memory}|80000|100000|no|0`);
+    }
+    if (args[0] === "ps") {
+      if (this.builderContainerLingers && !this.removed) return ok("builder-container-id\n");
+      return ok(this.removed ? "" : "builder-container-id\n");
+    }
+    if (args[0] === "rm" && args[1] === "-f") {
+      this.removed = true;
+      return ok();
+    }
+    return fail(`comando inesperado: ${args.join(" ")}`);
+  }
+}
+
+function builderWith(fake: FakeDocker): IsolatedBuildKitBuilder {
+  const builder = new IsolatedBuildKitBuilder();
+  builder.setCommandRunner(fake);
+  return builder;
+}
+
+describe("IsolatedBuildKitBuilder", () => {
+  beforeEach(() => {
+    process.env.KORRELO_BUILDKIT_MEMORY_MB = String(MEMORY_MB);
+    process.env.KORRELO_BUILDKIT_CPU_PERCENT = String(CPU_PERCENT);
+    process.env.KORRELO_BUILDKIT_MAX_PARALLELISM = "1";
+    process.env.KORRELO_BUILDKIT_CPUSET = "0";
+    delete process.env.KORRELO_ISOLATED_BUILD;
+  });
+
+  afterEach(() => {
+    delete process.env.KORRELO_BUILDKIT_MEMORY_MB;
+    delete process.env.KORRELO_BUILDKIT_CPU_PERCENT;
+    delete process.env.KORRELO_BUILDKIT_MAX_PARALLELISM;
+    delete process.env.KORRELO_BUILDKIT_CPUSET;
+    delete process.env.KORRELO_ISOLATED_BUILD;
+  });
+
+  it("cria builder dedicado com memória, CPU, cpuset, restrição de restart e paralelismo 1", async () => {
+    const fake = new FakeDocker();
+    const context = await builderWith(fake).ensure();
+
+    const create = fake.calls.find((args) => args[0] === "buildx" && args[1] === "create");
+    expect(create).toBeDefined();
+    expect(create).toEqual(
+      expect.arrayContaining(["--driver", "docker-container", "--config", expect.any(String)]),
+    );
+    const opts = create![create!.indexOf("--driver-opt") + 1];
+    expect(opts).toContain(`memory=${MEMORY_MB}m`);
+    expect(opts).toContain(`memory-swap=${MEMORY_MB}m`);
+    expect(opts).toContain("cpu-quota=80000");
+    expect(opts).toContain("cpu-shares=256");
+    expect(opts).toContain("default-load=true");
+    expect(opts).toContain("restart-policy=no");
+    expect(opts).toContain("cpuset-cpus=0");
+    expect(context.env.BUILDX_BUILDER).toContain("korrelo-buildkit-v3-");
+    expect(context.limits.maxParallelism).toBe(1);
+  });
+
+  it("reutiliza builder já criado sem recriar", async () => {
+    const fake = new FakeDocker();
+    fake.builderExists = true;
+    await builderWith(fake).ensure();
+    expect(fake.calls.filter((args) => args[0] === "buildx" && args[1] === "create")).toHaveLength(0);
+  });
+
+  it("recria builder antigo quando o cgroup real não comprova os limites", async () => {
+    const fake = new FakeDocker();
+    fake.builderExists = true;
+    fake.limitsCorrect = false;
+    const builder = builderWith(fake);
+
+    await expect(builder.ensure()).rejects.toThrow(/NÃO comprovou os limites/);
+    expect(fake.calls.some((args) => args[0] === "buildx" && args[1] === "rm")).toBe(true);
+    expect(fake.calls.filter((args) => args[0] === "buildx" && args[1] === "create")).toHaveLength(1);
+  });
+
+  it("falha fechado quando o build isolado é desligado explicitamente", async () => {
+    process.env.KORRELO_ISOLATED_BUILD = "off";
+    await expect(builderWith(new FakeDocker()).ensure()).rejects.toThrow(/DESLIGADO/);
+  });
+
+  it("cancelamento remove apenas o builder e comprova que ele sumiu", async () => {
+    const fake = new FakeDocker();
+    fake.builderExists = true;
+    const result = await builderWith(fake).cancel("teste");
+
+    expect(result.cancelled).toBe(true);
+    expect(result.verified).toBe(true);
+    expect(fake.calls.some((args) => args[0] === "buildx" && args[1] === "rm")).toBe(true);
+    expect(fake.calls.some((args) => args[0] === "restart")).toBe(false);
+    expect(fake.calls.some((args) => args[0] === "compose")).toBe(false);
+    expect(fake.calls.some((args) => args.includes("--rmi"))).toBe(false);
+  });
+
+  it("cancelamento usa fallback restrito ao container do builder", async () => {
+    const fake = new FakeDocker();
+    fake.builderExists = true;
+    fake.removeBuilderFails = true;
+    fake.builderContainerLingers = true;
+
+    const result = await builderWith(fake).cancel("teste");
+
+    expect(result.verified).toBe(true);
+    expect(fake.calls.some((args) => args[0] === "rm" && args[1] === "-f")).toBe(true);
+    expect(fake.calls.every((args) => !args.includes("korrelo-mesatta"))).toBe(true);
+  });
+
+  it("gera config BuildKit com max-parallelism e nome determinístico", () => {
+    const config = readIsolatedBuildConfig({
+      KORRELO_BUILDKIT_MEMORY_MB: "1536",
+      KORRELO_BUILDKIT_CPU_PERCENT: "80",
+      KORRELO_BUILDKIT_MAX_PARALLELISM: "1",
+    });
+    expect(config.name).toBe("korrelo-buildkit-v3-1536m-80p-1j");
+    expect(buildkitdConfigToml(1)).toContain("max-parallelism = 1");
+    expect(buildxCreateArgs(config).join(" ")).toContain("memory=1536m");
+    expect(buildxRemoveArgs(config.name).join(" ")).toContain("--keep-state");
+    expect(CONTAINER).toContain(config.name);
+  });
+});

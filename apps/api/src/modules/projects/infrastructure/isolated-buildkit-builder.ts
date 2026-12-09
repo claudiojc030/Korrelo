@@ -1,0 +1,346 @@
+import { Injectable, Logger } from "@nestjs/common";
+import { promises as fs } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { runCommand } from "../../../infrastructure/command-runner";
+
+/**
+ * BUILDER BUILDKIT ISOLADO (Smart Deploy V3).
+ *
+ * O build de projetos não pode rodar no builder padrão do daemon que hospeda
+ * Mesatta/Mongo/Evolution. Aqui criamos um builder `docker-container` dedicado,
+ * com cgroup próprio de memória/CPU, limite de paralelismo e sem restart
+ * automático. O Docker daemon de produção NÃO é reiniciado nem reconfigurado.
+ *
+ * Cancelamento é restrito ao container do builder (`docker buildx rm`), nunca
+ * ao daemon, aos containers de produção, volumes ou bancos.
+ */
+
+const DEFAULT_BUILDER_MEMORY_MB = 1536;
+const DEFAULT_BUILDER_CPU_PERCENT = 70;
+const DEFAULT_BUILDER_CPUSET = "0";
+const BUILDER_CPU_PERIOD = 100_000;
+const BUILDX_TIMEOUT_MS = 120_000;
+const BUILDX_CANCEL_TIMEOUT_MS = 60_000;
+const BUILDX_INSPECT_TIMEOUT_MS = 20_000;
+
+export interface IsolatedBuildConfig {
+  name: string;
+  memoryMb: number;
+  cpuPercent: number;
+  cpusetCpus: string | null;
+  maxParallelism: number;
+  configPath: string;
+}
+
+export interface IsolatedBuildContext {
+  builderName: string;
+  env: NodeJS.ProcessEnv;
+  limits: {
+    memoryMb: number;
+    cpuPercent: number;
+    cpusetCpus: string | null;
+    maxParallelism: number;
+  };
+}
+
+export interface BuildCancelResult {
+  cancelled: boolean;
+  reason: string;
+  verified: boolean;
+  detail: string;
+}
+
+function envInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): IsolatedBuildConfig {
+  const memoryMb = envInt("KORRELO_BUILDKIT_MEMORY_MB", DEFAULT_BUILDER_MEMORY_MB);
+  const cpuPercent = Math.min(
+    95,
+    Math.max(10, envInt("KORRELO_BUILDKIT_CPU_PERCENT", DEFAULT_BUILDER_CPU_PERCENT)),
+  );
+  const maxParallelism = Math.max(1, envInt("KORRELO_BUILDKIT_MAX_PARALLELISM", 1));
+  const cpuset = (env.KORRELO_BUILDKIT_CPUSET ?? DEFAULT_BUILDER_CPUSET).trim();
+  const name =
+    env.KORRELO_BUILDKIT_BUILDER?.trim() ||
+    `korrelo-buildkit-v3-${memoryMb}m-${cpuPercent}p-${maxParallelism}j`;
+  const stateDir = env.KORRELO_BUILD_STATE_DIR?.trim() || path.join(os.tmpdir(), "korrelo-build");
+  return {
+    name,
+    memoryMb,
+    cpuPercent,
+    cpusetCpus: cpuset.length > 0 ? cpuset : null,
+    maxParallelism,
+    configPath: path.join(stateDir, `${name}.buildkitd.toml`),
+  };
+}
+
+export function buildkitdConfigToml(maxParallelism: number): string {
+  return [
+    "# Gerado pelo Korrelo. Build em VPS pequena: UM passo por vez.",
+    "[worker.oci]",
+    `  max-parallelism = ${maxParallelism}`,
+    "",
+  ].join("\n");
+}
+
+export function buildxCreateArgs(config: IsolatedBuildConfig): string[] {
+  const quota = Math.round((config.cpuPercent / 100) * BUILDER_CPU_PERIOD);
+  const driverOpts = [
+    `memory=${config.memoryMb}m`,
+    // Mesmo valor de memory+swap: swap efetivo ZERO no builder.
+    `memory-swap=${config.memoryMb}m`,
+    `cpu-quota=${quota}`,
+    `cpu-period=${BUILDER_CPU_PERIOD}`,
+    // CPU shares baixos: produção tem prioridade relativa quando disputa CPU.
+    "cpu-shares=256",
+    "default-load=true",
+    "restart-policy=no",
+  ];
+  if (config.cpusetCpus) driverOpts.push(`cpuset-cpus=${config.cpusetCpus}`);
+  return [
+    "buildx",
+    "create",
+    "--name",
+    config.name,
+    "--driver",
+    "docker-container",
+    "--config",
+    config.configPath,
+    "--driver-opt",
+    driverOpts.join(","),
+  ];
+}
+
+export function buildxRemoveArgs(name: string, keepState = true): string[] {
+  return ["buildx", "rm", "--force", ...(keepState ? ["--keep-state"] : []), name];
+}
+
+export function builderContainerName(name: string): string {
+  return `buildx_buildkit_${name}0`;
+}
+
+export interface BuilderCommandRunner {
+  run(
+    command: string,
+    args: string[],
+    options: { timeoutMs: number },
+  ): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }>;
+}
+
+const defaultRunner: BuilderCommandRunner = {
+  run: (command, args, options) => runCommand(command, args, options),
+};
+
+@Injectable()
+export class IsolatedBuildKitBuilder {
+  private readonly logger = new Logger(IsolatedBuildKitBuilder.name);
+  private ensured: IsolatedBuildContext | null = null;
+  private commands: BuilderCommandRunner;
+
+  constructor() {
+    this.commands = defaultRunner;
+  }
+
+  /** Injeção usada apenas nos testes unitários. */
+  setCommandRunner(runner: BuilderCommandRunner): void {
+    this.commands = runner;
+    this.ensured = null;
+  }
+
+  get config(): IsolatedBuildConfig {
+    return readIsolatedBuildConfig();
+  }
+
+  /**
+   * Garante que o builder dedicado existe e que os limites REAIS estão no
+   * container. Se algo não puder ser comprovado, falha fechado: o build não
+   * pode cair no builder padrão do daemon de produção.
+   */
+  async ensure(): Promise<IsolatedBuildContext> {
+    if (this.ensured) return this.ensured;
+    if ((process.env.KORRELO_ISOLATED_BUILD ?? "").trim().toLowerCase() === "off") {
+      throw new Error(
+        "Build isolado está DESLIGADO por KORRELO_ISOLATED_BUILD=off. " +
+          "Builds de projeto ficam bloqueados para não derrubar a VPS.",
+      );
+    }
+
+    const config = this.config;
+    await fs.mkdir(path.dirname(config.configPath), { recursive: true });
+    await fs.writeFile(config.configPath, buildkitdConfigToml(config.maxParallelism), {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+
+    const exists = await this.inspectBuilder(config.name);
+    if (!exists) {
+      const created = await this.exec(buildxCreateArgs(config), BUILDX_TIMEOUT_MS);
+      if (created.exitCode !== 0) {
+        throw new Error(
+          `Não foi possível criar o builder isolado "${config.name}": ${this.errorText(created)}`,
+        );
+      }
+      const boot = await this.exec(["buildx", "inspect", "--bootstrap", config.name], BUILDX_TIMEOUT_MS);
+      if (boot.exitCode !== 0) {
+        throw new Error(
+          `Builder isolado "${config.name}" não iniciou: ${this.errorText(boot)}`,
+        );
+      }
+    }
+
+    const verified = await this.verifyBuilderLimits(config);
+    if (!verified.ok) {
+      // Builder antigo/adulterado: recria UMA vez com os limites corretos.
+      await this.exec(buildxRemoveArgs(config.name, true), BUILDX_CANCEL_TIMEOUT_MS);
+      const recreated = await this.exec(buildxCreateArgs(config), BUILDX_TIMEOUT_MS);
+      if (recreated.exitCode !== 0) {
+        throw new Error(
+          `Falha ao recriar builder isolado com limites comprovados: ${this.errorText(recreated)}`,
+        );
+      }
+      const boot = await this.exec(["buildx", "inspect", "--bootstrap", config.name], BUILDX_TIMEOUT_MS);
+      if (boot.exitCode !== 0) {
+        throw new Error(`Builder isolado não reiniciou: ${this.errorText(boot)}`);
+      }
+      const rechecked = await this.verifyBuilderLimits(config);
+      if (!rechecked.ok) {
+        throw new Error(
+          `Builder isolado NÃO comprovou os limites de segurança (${rechecked.detail}). ` +
+            "Build bloqueado; o daemon de produção não foi tocado.",
+        );
+      }
+    }
+
+    const context: IsolatedBuildContext = {
+      builderName: config.name,
+      env: {
+        BUILDX_BUILDER: config.name,
+        KORRELO_ISOLATED_BUILD: "1",
+      },
+      limits: {
+        memoryMb: config.memoryMb,
+        cpuPercent: config.cpuPercent,
+        cpusetCpus: config.cpusetCpus,
+        maxParallelism: config.maxParallelism,
+      },
+    };
+    this.ensured = context;
+    this.logger.log(
+      `[build] builder isolado pronto: ${config.name} ` +
+        `(mem=${config.memoryMb}MB, cpu=${config.cpuPercent}%, parallel=${config.maxParallelism})`,
+    );
+    return context;
+  }
+
+  /**
+   * Cancela SOMENTE o builder. `docker buildx rm --force` remove o container
+   * do BuildKit, encerrando o trabalho pesado; o daemon, os containers de
+   * produção, volumes e bancos não são tocados.
+   */
+  async cancel(reason: string): Promise<BuildCancelResult> {
+    const config = this.config;
+    const removed = await this.exec(buildxRemoveArgs(config.name, true), BUILDX_CANCEL_TIMEOUT_MS);
+    this.ensured = null;
+
+    // Fallback restrito: se o container do builder ainda existir, remove
+    // apenas ELE. Nunca `docker restart`, `docker system prune` ou containers
+    // de produção.
+    let verified = removed.exitCode === 0;
+    let detail = this.errorText(removed);
+    const container = builderContainerName(config.name);
+    const listed = await this.exec(
+      ["ps", "-a", "--filter", `name=^${container}$`, "--format", "{{.ID}}"],
+      BUILDX_INSPECT_TIMEOUT_MS,
+    );
+    if (listed.exitCode === 0 && listed.stdout.trim()) {
+      const id = listed.stdout.trim().split(/\s+/)[0];
+      const forced = await this.exec(["rm", "-f", id], BUILDX_CANCEL_TIMEOUT_MS);
+      verified = forced.exitCode === 0;
+      detail = this.errorText(forced);
+      const after = await this.exec(
+        ["ps", "-a", "--filter", `name=^${container}$`, "--format", "{{.ID}}"],
+        BUILDX_INSPECT_TIMEOUT_MS,
+      );
+      verified = after.exitCode === 0 && !after.stdout.trim();
+      if (!verified) {
+        detail = `container do builder ainda existe após cancelamento (${container})`;
+      }
+    }
+
+    this.logger.warn(
+      `[build] builder isolado cancelado (${reason}); verificado=${verified}` +
+        (detail ? `; detalhe=${detail}` : ""),
+    );
+    return { cancelled: removed.exitCode === 0 || verified, reason, verified, detail };
+  }
+
+  private async inspectBuilder(name: string): Promise<boolean> {
+    const result = await this.exec(["buildx", "inspect", name], BUILDX_INSPECT_TIMEOUT_MS);
+    return result.exitCode === 0;
+  }
+
+  private async verifyBuilderLimits(
+    config: IsolatedBuildConfig,
+  ): Promise<{ ok: boolean; detail: string }> {
+    const container = builderContainerName(config.name);
+    const result = await this.exec(
+      [
+        "inspect",
+        "--format",
+        "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}|{{.HostConfig.CpuQuota}}|{{.HostConfig.CpuPeriod}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.CpusetCpus}}",
+        container,
+      ],
+      BUILDX_INSPECT_TIMEOUT_MS,
+    );
+    if (result.exitCode !== 0) {
+      return { ok: false, detail: `container do builder não inspecionável: ${this.errorText(result)}` };
+    }
+    const [memoryRaw, swapRaw, quotaRaw, periodRaw, restart, cpuset] = result.stdout
+      .trim()
+      .split("|");
+    const expectedMemory = config.memoryMb * 1024 * 1024;
+    const expectedQuota = Math.round((config.cpuPercent / 100) * BUILDER_CPU_PERIOD);
+    const memory = Number.parseInt(memoryRaw ?? "", 10);
+    const swap = Number.parseInt(swapRaw ?? "", 10);
+    const quota = Number.parseInt(quotaRaw ?? "", 10);
+    const period = Number.parseInt(periodRaw ?? "", 10);
+    const problems: string[] = [];
+    if (memory !== expectedMemory) problems.push(`memória=${memoryRaw} (esperado ${expectedMemory})`);
+    if (swap !== expectedMemory) problems.push(`memory+swap=${swapRaw} (esperado ${expectedMemory})`);
+    if (quota !== expectedQuota) problems.push(`cpu-quota=${quotaRaw} (esperado ${expectedQuota})`);
+    if (period !== BUILDER_CPU_PERIOD) problems.push(`cpu-period=${periodRaw} (esperado ${BUILDER_CPU_PERIOD})`);
+    if ((restart ?? "").trim() !== "no") problems.push(`restart=${restart || "?"} (esperado no)`);
+    if (config.cpusetCpus && (cpuset ?? "").trim() !== config.cpusetCpus) {
+      problems.push(`cpuset=${cpuset || "?"} (esperado ${config.cpusetCpus})`);
+    }
+    return { ok: problems.length === 0, detail: problems.join("; ") };
+  }
+
+  private async exec(
+    args: string[],
+    timeoutMs: number,
+  ): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+    try {
+      return await this.commands.run("docker", args, { timeoutMs });
+    } catch (error) {
+      return {
+        exitCode: null,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+        timedOut: false,
+      };
+    }
+  }
+
+  private errorText(result: { stderr: string; stdout: string; timedOut: boolean }): string {
+    const text = (result.stderr || result.stdout || "").trim();
+    if (text) return text.slice(0, 500);
+    return result.timedOut ? "timeout" : "sem saída";
+  }
+}

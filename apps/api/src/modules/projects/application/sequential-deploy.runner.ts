@@ -1,4 +1,6 @@
 import type { DeployConfig } from "../domain/container-orchestrator";
+import type { BuildResourceWatchdog } from "../infrastructure/build-resource-watchdog";
+import { readBuildThresholds } from "../../../infrastructure/host-resources";
 
 /**
  * PIPELINE SEQUENCIAL (Smart Deploy V2) — preparação de build e staging.
@@ -17,6 +19,8 @@ import type { DeployConfig } from "../domain/container-orchestrator";
 
 export interface SequentialPhaseOrchestrator {
   buildCandidate(config: DeployConfig): Promise<string>;
+  /** Cancela SOMENTE o builder isolado; nunca produção/daemon. */
+  cancelBuild?(): Promise<unknown>;
   startStaging(config: DeployConfig): Promise<string>;
   imageId(reference: string): Promise<string | null>;
   containerImageId(containerName: string): Promise<string | null>;
@@ -87,6 +91,7 @@ export class SequentialDeployRunner {
   constructor(
     private readonly orchestrator: SequentialPhaseOrchestrator,
     private readonly preflight: SequentialPhasePreflight,
+    private readonly watchdog: BuildResourceWatchdog | null = null,
   ) {}
 
   async prepare(input: SequentialPrepareInput): Promise<SequentialPrepareResult> {
@@ -158,12 +163,53 @@ export class SequentialDeployRunner {
       }
 
       const buildStartedAt = Date.now();
+      let watchdogCancelReason: string | null = null;
+      const buildPromise = this.orchestrator.buildCandidate(input.config);
+      const canCancelBuild = typeof this.orchestrator.cancelBuild === "function";
+      const watchdogHandle =
+        this.watchdog && canCancelBuild
+          ? this.watchdog.start({
+              log: input.log,
+              minimumMemAvailableMb: Math.max(
+                input.buildRequirementMb,
+                readBuildThresholds().memAvailableMb,
+              ),
+              onCritical: async (reason) => {
+                watchdogCancelReason = reason;
+                input.log(`[build] cancelando builder isolado: ${reason}`);
+                try {
+                  await this.orchestrator.cancelBuild!();
+                } catch (error) {
+                  input.log(
+                    `[build] falha ao cancelar builder isolado: ${error instanceof Error ? error.message : String(error)}`,
+                  );
+                }
+              },
+            })
+          : null;
       try {
-        buildLog = await this.orchestrator.buildCandidate(input.config);
+        buildLog = await buildPromise;
       } catch (error) {
+        watchdogHandle?.stop();
+        if (watchdogCancelReason) {
+          throw new SequentialDeployError(
+            "build",
+            `Build interrompido pelo watchdog para proteger a VPS: ${watchdogCancelReason}. ` +
+              "Nenhum container de produção foi tocado.",
+          );
+        }
         throw new SequentialDeployError(
           "build",
           `Build falhou antes de qualquer container: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } finally {
+        watchdogHandle?.stop();
+      }
+      if (watchdogCancelReason) {
+        throw new SequentialDeployError(
+          "build",
+          `Build interrompido pelo watchdog para proteger a VPS: ${watchdogCancelReason}. ` +
+            "Nenhum container de produção foi tocado.",
         );
       }
       buildDurationMs = Date.now() - buildStartedAt;

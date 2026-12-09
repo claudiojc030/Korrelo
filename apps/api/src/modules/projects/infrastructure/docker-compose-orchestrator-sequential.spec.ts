@@ -71,6 +71,23 @@ describe("DockerComposeOrchestrator - pipeline sequencial", () => {
     expect(compose!.env?.KORRELO_IMAGE_TAG).toBe("commit-aaaaaaabbbbb");
   });
 
+  it("build injeta o builder isolado no ambiente do compose", async () => {
+    const builder = {
+      ensure: jest.fn(async () => ({
+        builderName: "korrelo-buildkit-test",
+        env: { BUILDX_BUILDER: "korrelo-buildkit-test", KORRELO_ISOLATED_BUILD: "1" },
+        limits: { memoryMb: 1536, cpuPercent: 80, cpusetCpus: "0", maxParallelism: 1 },
+      })),
+      cancel: jest.fn(),
+    };
+    await new DockerComposeOrchestrator(builder as never).buildCandidate(config());
+
+    const compose = calls.find((call) => call.command === "docker" && call.args.includes("compose"));
+    expect(compose?.env?.BUILDX_BUILDER).toBe("korrelo-buildkit-test");
+    expect(compose?.env?.KORRELO_IMAGE_TAG).toBe("commit-aaaaaaabbbbb");
+    expect(builder.ensure).toHaveBeenCalledTimes(1);
+  });
+
   it("staging sobe com --no-build e --no-deps (sem build duplicado)", async () => {
     await new DockerComposeOrchestrator().startStaging(config());
 

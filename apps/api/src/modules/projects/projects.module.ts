@@ -75,6 +75,8 @@ import { JavaDockerfileGenerator } from "./infrastructure/java-dockerfile-genera
 import { DotnetDockerfileGenerator } from "./infrastructure/dotnet-dockerfile-generator";
 import { DockerfileGeneratorRegistry } from "./infrastructure/dockerfile-generator-registry";
 import { DockerComposeOrchestrator } from "./infrastructure/docker-compose-orchestrator";
+import { IsolatedBuildKitBuilder } from "./infrastructure/isolated-buildkit-builder";
+import { BuildResourceWatchdog } from "./infrastructure/build-resource-watchdog";
 import { DockerComposeFileBuilder } from "./infrastructure/docker-compose-file-builder";
 import { PortAllocator } from "./infrastructure/port-allocator";
 import { HttpHealthChecker } from "./infrastructure/http-health-checker";
@@ -222,6 +224,8 @@ import {
     JavaDockerfileGenerator,
     DotnetDockerfileGenerator,
     DockerComposeFileBuilder,
+    IsolatedBuildKitBuilder,
+    BuildResourceWatchdog,
     PortAllocator,
     ProjectDiskUsageService,
     EnvVarCipher,
@@ -234,12 +238,16 @@ import {
       // Runner puro do pipeline sequencial. Só é usado quando
       // KORRELO_SEQUENTIAL_BUILD=1 e há commit fixado; sem a flag, nunca roda.
       provide: SequentialDeployRunner,
-      useFactory: (orchestrator: ContainerOrchestrator, preflight: ResourcePreflightService) =>
+      useFactory: (orchestrator: ContainerOrchestrator, preflight: ResourcePreflightService, watchdog: BuildResourceWatchdog) =>
         new SequentialDeployRunner(
           {
             buildCandidate: (config) => {
               if (!orchestrator.buildCandidate) throw new Error("orquestrador sem buildCandidate");
               return orchestrator.buildCandidate(config);
+            },
+            cancelBuild: () => {
+              if (!orchestrator.cancelBuild) return Promise.resolve({ cancelled: false });
+              return orchestrator.cancelBuild();
             },
             startStaging: (config) => {
               if (!orchestrator.startStaging) throw new Error("orquestrador sem startStaging");
@@ -255,8 +263,9 @@ import {
             },
           },
           preflight,
+          watchdog,
         ),
-      inject: [CONTAINER_ORCHESTRATOR, ResourcePreflightService],
+      inject: [CONTAINER_ORCHESTRATOR, ResourcePreflightService, BuildResourceWatchdog],
     },
     ResourcePreflightService,
     {

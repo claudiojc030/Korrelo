@@ -1,0 +1,79 @@
+# Build isolado e watchdog (Smart Deploy V3)
+
+## Objetivo
+
+Impedir que um build de projeto comprometa a VPS que hospeda Mesatta, MongoDB,
+Evolution API, PostgreSQL, Redis e o próprio Korrelo.
+
+## Builder dedicado
+
+O SequentialDeployRunner usa um builder Buildx `docker-container` separado do
+daemon de produção. O Compose recebe `BUILDX_BUILDER` e roda o build no builder
+limitado.
+
+Limites padrão:
+
+- memória: `KORRELO_BUILDKIT_MEMORY_MB=1536`
+- CPU: `KORRELO_BUILDKIT_CPU_PERCENT=70`
+- CPUs permitidas: `KORRELO_BUILDKIT_CPUSET=0`
+- paralelismo BuildKit: `KORRELO_BUILDKIT_MAX_PARALLELISM=1`
+- `memory-swap` igual à memória: swap efetivo zero no builder
+- `restart-policy=no`
+- `default-load=true`
+
+O builder é criado/reutilizado com nome determinístico. Se o container do
+builder não comprovar os limites reais via `docker inspect`, ele é recriado; se
+ainda assim não comprovar, o build falha fechado.
+
+Nunca reconfigura, reinicia ou limita o `docker.service` de produção.
+
+## Cancelamento
+
+O watchdog remove **apenas** o builder Buildx (`docker buildx rm --force
+--keep-state`) e, se necessário, remove **apenas** o container
+`buildx_buildkit_<builder>0`. Não executa `docker restart`, prune de containers,
+volume, rede ou banco.
+
+## Watchdog
+
+Amostra a cada 2 s, durante o build:
+
+- `MemAvailable`
+- load average
+- atividade de swap
+- PSI de memória
+- disco livre
+
+Duas amostras consecutivas críticas disparam cancelamento. A imagem incompleta
+não é promovida: o runner lança erro antes de staging/promoção.
+
+Variáveis:
+
+- `KORRELO_BUILD_WATCHDOG_INTERVAL_MS`
+- `KORRELO_BUILD_WATCHDOG_BREACHES`
+- `KORRELO_BUILD_WATCHDOG_MEM_MB`
+
+## Auto-deploy
+
+- Por projeto: `autoDeployEnabled=false`.
+- Kill switch global: `KORRELO_AUTO_DEPLOY_DISABLED=1|true|yes`.
+
+Jobs `interrupted` continuam exigindo retry manual; o boot não os reexecuta.
+
+## Rollout seguro
+
+1. Aplicar em ambiente descartável com Docker real.
+2. Criar builder e confirmar `docker inspect buildx_buildkit_<nome>0` com
+   memória, CPU, restart e cpuset corretos.
+3. Rodar build sintético com alocação acima do limite e confirmar que o build
+   falha e o host permanece responsivo.
+4. Rodar watchdog com pressão sintética e confirmar que só o builder é
+   removido.
+5. Confirmar containers sintéticos de produção, volumes e bancos intactos.
+6. Só depois atualizar a VPS comercial.
+
+## Limitação desta entrega
+
+A validação feita no repositório é unitária e de integração com executores
+simulados. O ambiente local não possui Docker, então o estresse com Docker real
+em host descartável ainda é obrigatório antes do GO de produção.

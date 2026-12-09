@@ -205,6 +205,8 @@ export interface ContainerOrchestrator {
    * criar/recriar container. Não toca na produção.
    */
   buildCandidate?(config: DeployConfig): Promise<string>;
+  /** Cancela SOMENTE o builder isolado; nunca produção/daemon. */
+  cancelBuild?(): Promise<unknown>;
   /**
    * FASE 2 do pipeline sequencial: sobe SOMENTE o staging a partir da imagem
    * já construída (`up --no-build --no-deps app_staging`). Nunca builda.

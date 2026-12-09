@@ -32,6 +32,13 @@ export class HandleGithubPushWebhookUseCase {
    * iniciado nunca é cancelado, e cada job tem UM commit.
    */
   async execute(event: GithubPushEvent): Promise<{ triggered: string[]; jobs: string[] }> {
+    if (autoDeployDisabled()) {
+      this.logger.warn(
+        "[deploy] webhook recebido, mas auto-deploy está DESLIGADO globalmente " +
+          "(KORRELO_AUTO_DEPLOY_DISABLED). Nenhum job foi enfileirado.",
+      );
+      return { triggered: [], jobs: [] };
+    }
     const pushedBranch = event.ref.replace(/^refs\/heads\//, "");
     const candidates = await this.projectRepository.findByRepoUrl(event.repositoryCloneUrl);
 
@@ -58,4 +65,9 @@ export class HandleGithubPushWebhookUseCase {
 
     return { triggered, jobs };
   }
+}
+
+function autoDeployDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = (env.KORRELO_AUTO_DEPLOY_DISABLED ?? "").trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes";
 }

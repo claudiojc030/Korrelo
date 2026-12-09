@@ -254,6 +254,35 @@ describe("SequentialDeployRunner", () => {
     expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
   });
 
+  it("watchdog cancela o builder isolado e impede staging/promoção", async () => {
+    const { orchestrator, preflight } = harness();
+    let cancelled = false;
+    orchestrator.buildCandidate = jest.fn(
+      () =>
+        new Promise<string>((_resolve, reject) => {
+          orchestrator.cancelBuild = jest.fn(async () => {
+            cancelled = true;
+            reject(new Error("build cancelado pelo builder"));
+          });
+        }),
+    );
+    const watchdog = {
+      start: (options: { onCritical: (reason: string) => Promise<void> }) => {
+        void options.onCritical("PSI memória crítico");
+        return { stop: jest.fn(), tripped: () => "PSI memória crítico" };
+      },
+    } as never;
+    const guarded = new SequentialDeployRunner(orchestrator, preflight, watchdog);
+    const base = input();
+
+    await expect(
+      guarded.prepare({ ...base, buildRequirementMb: 1200 }),
+    ).rejects.toMatchObject({ phase: "build" });
+
+    expect(cancelled).toBe(true);
+    expect(orchestrator.startStaging).not.toHaveBeenCalled();
+  });
+
   it("não builda quando o preflight da primeira fase reprova", async () => {
     const { runner, orchestrator } = harness({ waits: [{ safe: false }] });
 
