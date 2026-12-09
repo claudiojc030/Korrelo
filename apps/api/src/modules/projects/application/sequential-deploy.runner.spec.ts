@@ -301,6 +301,17 @@ describe("SequentialDeployRunner", () => {
     expect(orchestrator.startStaging).not.toHaveBeenCalled();
   });
 
+  it("falha/timeout do build também limpa o builder isolado", async () => {
+    const { runner, orchestrator } = harness({ buildError: new Error("timeout do cliente") });
+    const cancelBuild = jest.fn(async () => undefined);
+    orchestrator.cancelBuild = cancelBuild;
+
+    await expect(runner.prepare(input())).rejects.toMatchObject({ phase: "build" });
+
+    expect(cancelBuild).toHaveBeenCalledTimes(1);
+    expect(orchestrator.startStaging).not.toHaveBeenCalled();
+  });
+
   it("memória insuficiente após o build não sobe staging", async () => {
     const { runner, orchestrator } = harness({ waits: [{ safe: true }, { safe: false }] });
 

@@ -167,4 +167,12 @@ describe("IsolatedBuildKitBuilder", () => {
     expect(buildxRemoveArgs(config.name).join(" ")).toContain("--keep-state");
     expect(CONTAINER).toContain(config.name);
   });
+
+  it("default de memória é proporcional ao host e não fixa CPU 0", () => {
+    const config = readIsolatedBuildConfig({});
+    expect(config.memoryMb).toBeGreaterThanOrEqual(512);
+    expect(config.memoryMb).toBeLessThanOrEqual(1536);
+    expect(config.cpusetCpus).toBeNull();
+    expect(buildxCreateArgs(config).join(" ")).not.toContain("cpuset-cpus");
+  });
 });

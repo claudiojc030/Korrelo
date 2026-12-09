@@ -191,6 +191,19 @@ export class SequentialDeployRunner {
         buildLog = await buildPromise;
       } catch (error) {
         watchdogHandle?.stop();
+        // Timeout do cliente não garante que o BuildKit parou. Em QUALQUER
+        // falha, remove o builder isolado para encerrar trabalho pesado.
+        if (!watchdogCancelReason && canCancelBuild) {
+          try {
+            await this.orchestrator.cancelBuild!();
+          } catch (cancelError) {
+            input.log(
+              `[build] falha ao limpar builder após erro: ${
+                cancelError instanceof Error ? cancelError.message : String(cancelError)
+              }`,
+            );
+          }
+        }
         if (watchdogCancelReason) {
           throw new SequentialDeployError(
             "build",

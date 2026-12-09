@@ -1,4 +1,4 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
 import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,9 +16,8 @@ import { runCommand } from "../../../infrastructure/command-runner";
  * ao daemon, aos containers de produção, volumes ou bancos.
  */
 
-const DEFAULT_BUILDER_MEMORY_MB = 1536;
 const DEFAULT_BUILDER_CPU_PERCENT = 70;
-const DEFAULT_BUILDER_CPUSET = "0";
+const DEFAULT_BUILDER_CPUSET = "";
 const BUILDER_CPU_PERIOD = 100_000;
 const BUILDX_TIMEOUT_MS = 120_000;
 const BUILDX_CANCEL_TIMEOUT_MS = 60_000;
@@ -59,7 +58,14 @@ function envInt(name: string, fallback: number): number {
 }
 
 export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): IsolatedBuildConfig {
-  const memoryMb = envInt("KORRELO_BUILDKIT_MEMORY_MB", DEFAULT_BUILDER_MEMORY_MB);
+  const totalMemMb = Math.round(os.totalmem() / 1024 / 1024);
+  // Default proporcional ao host: nunca entrega 1,5 GB numa máquina de 2 GB.
+  // O teto de 1536 MB evita que uma VPS de 4 GB reserve memória demais.
+  const safeDefaultMemory = Math.min(
+    1536,
+    Math.max(512, Math.floor(totalMemMb * 0.25)),
+  );
+  const memoryMb = envInt("KORRELO_BUILDKIT_MEMORY_MB", safeDefaultMemory);
   const cpuPercent = Math.min(
     95,
     Math.max(10, envInt("KORRELO_BUILDKIT_CPU_PERCENT", DEFAULT_BUILDER_CPU_PERCENT)),
@@ -138,13 +144,31 @@ const defaultRunner: BuilderCommandRunner = {
 };
 
 @Injectable()
-export class IsolatedBuildKitBuilder {
+export class IsolatedBuildKitBuilder implements OnModuleInit {
   private readonly logger = new Logger(IsolatedBuildKitBuilder.name);
   private ensured: IsolatedBuildContext | null = null;
   private commands: BuilderCommandRunner;
 
   constructor() {
     this.commands = defaultRunner;
+  }
+
+  /**
+   * Após restart inesperado do Core, o container do builder pode ter ficado
+   * para trás (junto com processos de build). Remove SOMENTE o builder; cache
+   * é preservado via --keep-state. Jobs running viram interrupted no worker.
+   */
+  async onModuleInit(): Promise<void> {
+    if (process.env.NODE_ENV === "test" || process.env.JEST_WORKER_ID) return;
+    try {
+      await this.cancel("limpeza de builder órfão no startup");
+    } catch (error) {
+      this.logger.warn(
+        `[build] limpeza de startup do builder não pôde ser concluída: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   /** Injeção usada apenas nos testes unitários. */

@@ -13,13 +13,16 @@ limitado.
 
 Limites padrão:
 
-- memória: `KORRELO_BUILDKIT_MEMORY_MB=1536`
-- CPU: `KORRELO_BUILDKIT_CPU_PERCENT=70`
-- CPUs permitidas: `KORRELO_BUILDKIT_CPUSET=0`
+- memória: `min(1536 MB, max(512 MB, 25% da RAM total))`, ajustável em
+  `KORRELO_BUILDKIT_MEMORY_MB`
+- CPU: `KORRELO_BUILDKIT_CPU_PERCENT=70` de um núcleo
+- cpuset: omitido por padrão; use `KORRELO_BUILDKIT_CPUSET` apenas se quiser
+  fixar CPUs específicas
 - paralelismo BuildKit: `KORRELO_BUILDKIT_MAX_PARALLELISM=1`
 - `memory-swap` igual à memória: swap efetivo zero no builder
 - `restart-policy=no`
 - `default-load=true`
+- `cpu-shares=256` (produção tem prioridade relativa)
 
 O builder é criado/reutilizado com nome determinístico. Se o container do
 builder não comprovar os limites reais via `docker inspect`, ele é recriado; se
