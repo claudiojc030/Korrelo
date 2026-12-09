@@ -14,6 +14,10 @@ Ainda recomendado repetir em VM Linux/host descartável antes do rollout amplo.
 - Auto-deploy global pode ser desligado com `KORRELO_AUTO_DEPLOY_DISABLED=1`.
 - Jobs interrompidos continuam exigindo retry manual.
 - Limpeza de builder órfão no startup do Core, preservando cache.
+- Detecção de Docker Engine, Compose, Buildx e cgroup v2; incompatibilidade
+  bloqueia o build com mensagem explícita.
+- GC do cache exclusivo do builder com teto de 2 GB; nunca toca em imagens de
+  produção ou volumes comerciais.
 
 ## Aviso para administradores
 
@@ -67,18 +71,63 @@ KORRELO_AUTO_DEPLOY_DISABLED=1
 Use `KORRELO_AUTO_DEPLOY_DISABLED=1` até a validação real do ambiente e do
 build sintético.
 
-## Procedimento de atualização (sem reiniciar aplicações comerciais)
+## Plano de canário (VPS comercial)
 
-1. Backup do SQLite do Core.
-2. Colocar o worker de deploy em drain.
-3. Parar somente os processos do Core Korrelo (API/Web), nunca Docker, Mesatta,
-   Evolution, bancos ou containers de projeto.
-4. Publicar o novo Core.
-5. Subir o Core e validar `/health`, login e painel.
-6. Verificar que nenhum container de projeto mudou de ID, imagem, restart ou
-   health.
-7. Manter auto-deploy desligado.
-8. Executar um build sintético controlado antes do primeiro deploy real.
+### Antes de tocar no Core
+
+Somente leitura:
+
+1. Registrar SHA atual do Core e imagem/tag.
+2. Registrar `docker ps`, `docker inspect` de Mesatta, Evolution, bancos e Redis:
+   ID, imagem, StartedAt, RestartCount, health, redes, portas, volumes.
+3. Verificar `MemAvailable`, swap, PSI, load e disco.
+4. Confirmar backup verificado do SQLite.
+5. Confirmar Docker Engine, Compose, Buildx e cgroup v2.
+6. Configurar `KORRELO_BUILD_ADMISSION_DISABLED=1` e auto-deploy desligado.
+
+### Atualização
+
+1. Drenar o worker.
+2. Parar somente API/Web do Korrelo.
+3. Publicar o Core novo.
+4. Subir somente o Core.
+5. Validar `/health`, login, painel e monitoramento.
+6. Repetir `docker inspect` dos containers comerciais e comparar com a linha de
+   base. Nenhum container de projeto pode ter sido reiniciado.
+
+### Primeiro build controlado
+
+Somente após autorização separada:
+
+1. Remover `KORRELO_BUILD_ADMISSION_DISABLED`.
+2. Executar um projeto sintético ou o projeto canário em janela de manutenção.
+3. Confirmar no log: builder isolado, limites de 1024 MB/70%, cgroup v2.
+4. Confirmar watchdog ativo durante o build.
+5. Acompanhar memória, CPU, PSI e disco.
+6. Confirmar staging, promoção e rollback.
+7. Manter auto-deploy desligado até o canário concluir.
+
+### Critérios de abortar imediatamente
+
+- Mesatta/Evolution/bancos mudarem ID, imagem, restart ou health.
+- `MemAvailable` cair abaixo de 1,2 GB ou PSI full passar de 0,01.
+- CPU do host ficar saturada por mais de 60 s sem resposta do painel.
+- Builder ultrapassar os limites comprovados ou não for cancelável.
+- Qualquer container comercial for recriado ou reiniciado.
+- Health do Core ou do projeto canário falhar.
+- Build iniciar sem o builder isolado comprovado.
+
+## Rollback do Core
+
+1. Manter `KORRELO_BUILD_ADMISSION_DISABLED=1` durante o rollback.
+2. Parar somente o Core.
+3. Restaurar SHA/imagem anterior e o SQLite quando aplicável.
+4. Subir o Core.
+5. Validar `/health`, login e painel.
+6. Confirmar containers comerciais com os mesmos IDs/imagens/health da linha
+   de base.
+7. Não executar `docker compose down`, prune, restart do daemon ou remoção de
+   volumes.
 
 ## Rollback do Core
 

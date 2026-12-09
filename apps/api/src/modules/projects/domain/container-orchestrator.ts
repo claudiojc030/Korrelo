@@ -277,6 +277,8 @@ export interface BuildArtifactPruneResult {
   imagePrune: BuildArtifactPruneOutcome;
   /** `docker builder prune -f --reserved-space <reserva>`. */
   builderPrune: BuildArtifactPruneOutcome;
+  /** `docker buildx prune --builder korrelo-...` - só cache do builder isolado. */
+  isolatedBuilderPrune?: BuildArtifactPruneOutcome;
   /** Reserva mínima de cache preservada (ex.: "2GB"). */
   reservedSpace: string;
 }

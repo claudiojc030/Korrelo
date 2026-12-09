@@ -151,6 +151,33 @@ builder isolado cancelado (limpeza de builder órfão no startup); verificado=tr
 - WSL limitado por `.wslconfig`: 4 GB RAM, 1 vCPU, swap 0.
 - Nenhum arquivo de usuário apagado.
 
+## Cache do builder
+
+GC real executado pelo código compilado:
+
+```text
+ensure={"builderName":"korrelo-buildkit-v3-1024m-70p-1j",...}
+prune={"ok":true,"output":"Total:\t0B","error":null}
+```
+
+Comando usado: `docker buildx prune --builder <nome> --force --max-used-space 2GB`.
+Somente cache do builder; nenhuma imagem/volume de produção é referenciado.
+
+## Compatibilidade real
+
+O `ensure()` compilado executou:
+
+```text
+Docker Engine 29.10.1
+Docker Compose v5.8.1
+Docker Buildx v0.39.1
+BuildKit v0.35.1
+cgroup2fs em /sys/fs/cgroup
+```
+
+O `ensure()` falha fechado se Docker, Buildx, Compose ou controlador de memória
+do cgroup v2 não forem comprovados.
+
 ## Limitações
 
 - WSL2 não é idêntico ao kernel/cgroup de uma VPS Linux completa; o teste foi

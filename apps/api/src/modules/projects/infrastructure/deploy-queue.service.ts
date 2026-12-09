@@ -51,6 +51,11 @@ function envInt(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function buildAdmissionDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = (env.KORRELO_BUILD_ADMISSION_DISABLED ?? "").trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes";
+}
+
 /**
  * Quantas vezes o worker tenta de novo quando o host está sem folga.
  * Configurável para o operador ajustar a janela de espera sem deploy de
@@ -670,6 +675,10 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
    * chamam para exercitar a fila sem depender de timer).
    */
   async processNextJob(): Promise<void> {
+    // GATE EXPLÍCITO DE ADMISSÃO: durante upgrade/canário, nenhum build começa
+    // até o operador remover esta variável. Jobs webhook/manuais continuam na
+    // fila; nada é executado e nenhum container é tocado.
+    if (buildAdmissionDisabled()) return;
     // Em drain (atualização do Korrelo), nenhum job novo começa.
     if (this.isDraining()) return;
     if (this.working) return;

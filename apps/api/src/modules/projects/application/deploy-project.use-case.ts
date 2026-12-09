@@ -1302,11 +1302,21 @@ export class DeployProjectUseCase {
       const builderLine = result.builderPrune.ok
         ? `cache BuildKit: ok (reserva ${result.reservedSpace})`
         : `cache BuildKit: FALHOU (${result.builderPrune.error ?? "erro desconhecido"})`;
+      const isolatedLine = result.isolatedBuilderPrune
+        ? result.isolatedBuilderPrune.ok
+          ? `cache do builder isolado: ok (${result.isolatedBuilderPrune.output ?? "podado"})`
+          : `cache do builder isolado: FALHOU (${result.isolatedBuilderPrune.error ?? "erro desconhecido"})`
+        : null;
+      const summary = [imageLine, builderLine, isolatedLine].filter(Boolean).join("; ");
 
-      if (result.imagePrune.ok && result.builderPrune.ok) {
-        this.deployLogger.log("cleanup", context, `limpeza de cache concluída - ${imageLine}; ${builderLine}`);
+      if (
+        result.imagePrune.ok &&
+        result.builderPrune.ok &&
+        (!result.isolatedBuilderPrune || result.isolatedBuilderPrune.ok)
+      ) {
+        this.deployLogger.log("cleanup", context, `limpeza de cache concluída - ${summary}`);
       } else {
-        this.deployLogger.warn("cleanup", context, `limpeza de cache parcial - ${imageLine}; ${builderLine}`);
+        this.deployLogger.warn("cleanup", context, `limpeza de cache parcial - ${summary}`);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

@@ -18,6 +18,7 @@ class FakeDocker implements BuilderCommandRunner {
   limitsCorrect = true;
   removeBuilderFails = false;
   builderContainerLingers = false;
+  failBuildxVersion = false;
   private removed = false;
 
   async run(
@@ -29,6 +30,18 @@ class FakeDocker implements BuilderCommandRunner {
     const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "", timedOut: false });
     const fail = (stderr = "falha simulada") => ({ exitCode: 1, stdout: "", stderr, timedOut: false });
 
+    if (args[0] === "buildx" && args[1] === "version") {
+      return this.failBuildxVersion ? fail("buildx ausente") : ok("github.com/docker/buildx v0.39.1");
+    }
+    if (args[0] === "compose" && args[1] === "version") {
+      return ok("Docker Compose version v2.0.0");
+    }
+    if (args[0] === "version") {
+      return ok("29.0.0");
+    }
+    if (args[0] === "buildx" && args[1] === "prune") {
+      return ok("pruned cache");
+    }
     if (args[0] === "buildx" && args[1] === "inspect" && args[2] === "--bootstrap") {
       return ok();
     }
@@ -127,6 +140,25 @@ describe("IsolatedBuildKitBuilder", () => {
   it("falha fechado quando o build isolado é desligado explicitamente", async () => {
     process.env.KORRELO_ISOLATED_BUILD = "off";
     await expect(builderWith(new FakeDocker()).ensure()).rejects.toThrow(/DESLIGADO/);
+  });
+
+  it("falha fechado quando Buildx/Compose/Docker não estão compatíveis", async () => {
+    const fake = new FakeDocker();
+    fake.failBuildxVersion = true;
+    await expect(builderWith(fake).ensure()).rejects.toThrow(/Docker Buildx indisponível/);
+    expect(fake.calls.some((args) => args[0] === "buildx" && args[1] === "create")).toBe(false);
+  });
+
+  it("GC do builder usa teto de cache e nunca prune de imagens", async () => {
+    const fake = new FakeDocker();
+    fake.builderExists = true;
+    const result = await builderWith(fake).pruneCache();
+    const prune = fake.calls.find((args) => args[0] === "buildx" && args[1] === "prune");
+    expect(result.ok).toBe(true);
+    expect(prune).toEqual(
+      expect.arrayContaining(["--max-used-space", "2GB", "--builder"]),
+    );
+    expect(fake.calls.some((args) => args[0] === "image" || args[0] === "system")).toBe(false);
   });
 
   it("cancelamento remove apenas o builder e comprova que ele sumiu", async () => {

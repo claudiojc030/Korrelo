@@ -402,6 +402,28 @@ describe("DeployQueueService (fila global)", () => {
     expect((await repo.findById(job.id))?.attempt).toBe(1);
   });
 
+  it("gate de admissão bloqueia builds durante upgrade/canário", async () => {
+    process.env.KORRELO_BUILD_ADMISSION_DISABLED = "1";
+    try {
+      const repo = new InMemoryDeployJobRepository();
+      const deploy = new FakeDeployProject();
+      const queue = buildQueue(repo, new FakePreflight(), deploy);
+
+      const { job } = await queue.enqueue({
+        projectId: "proj-a",
+        commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+        branch: "main",
+        trigger: "webhook",
+      });
+      await queue.processNextJob();
+
+      expect(deploy.executed).toEqual([]);
+      expect((await repo.findById(job.id))?.status).toBe("queued");
+    } finally {
+      delete process.env.KORRELO_BUILD_ADMISSION_DISABLED;
+    }
+  });
+
   it("shutdown gracioso: nenhum job novo começa", async () => {
     const repo = new InMemoryDeployJobRepository();
     const deploy = new FakeDeployProject();

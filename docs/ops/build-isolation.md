@@ -60,8 +60,20 @@ Variáveis:
 
 - Por projeto: `autoDeployEnabled=false`.
 - Kill switch global: `KORRELO_AUTO_DEPLOY_DISABLED=1|true|yes`.
+- Gate de admissão durante upgrade/canário: `KORRELO_BUILD_ADMISSION_DISABLED=1`.
+  Webhooks/manuais podem enfileirar, mas nenhum build começa até remover a
+  variável. Jobs existentes ficam na fila.
 
 Jobs `interrupted` continuam exigindo retry manual; o boot não os reexecuta.
+
+## Cache do builder
+
+- Teto padrão: `KORRELO_BUILDKIT_CACHE_MAX=2GB`.
+- O cleanup do deploy executa `docker buildx prune --builder <nome>
+  --max-used-space 2GB --force`. Remove apenas cache do builder dedicado.
+- Nunca executa `docker system prune`, `docker image prune -a`, remoção de
+  volume comercial ou remoção de imagem `commit-*` em uso.
+- Se o builder não existir, o GC é um no-op seguro.
 
 ## Rollout seguro
 

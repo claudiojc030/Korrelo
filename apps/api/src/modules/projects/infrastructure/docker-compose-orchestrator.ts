@@ -902,6 +902,9 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
       ["builder", "prune", "-f", "--reserved-space", BUILD_CACHE_RESERVE],
       BUILD_CACHE_PRUNE_TIMEOUT_MS,
     );
+    const isolatedBuilderPrune = this.isolatedBuilder
+      ? await this.isolatedBuilder.pruneCache()
+      : undefined;
 
     if (!imagePrune.ok) {
       this.logger.warn(`Falha ao limpar imagens dangling: ${imagePrune.error}`);
@@ -909,8 +912,11 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
     if (!builderPrune.ok) {
       this.logger.warn(`Falha ao limpar cache de build: ${builderPrune.error}`);
     }
+    if (isolatedBuilderPrune && !isolatedBuilderPrune.ok) {
+      this.logger.warn(`Falha ao limpar cache do builder isolado: ${isolatedBuilderPrune.error}`);
+    }
 
-    return { imagePrune, builderPrune, reservedSpace: BUILD_CACHE_RESERVE };
+    return { imagePrune, builderPrune, isolatedBuilderPrune, reservedSpace: BUILD_CACHE_RESERVE };
   }
 
   async teardown(config: TeardownConfig): Promise<void> {

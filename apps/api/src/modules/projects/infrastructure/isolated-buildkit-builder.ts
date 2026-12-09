@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { runCommand } from "../../../infrastructure/command-runner";
+import type { BuildArtifactPruneOutcome } from "../domain/container-orchestrator";
 
 /**
  * BUILDER BUILDKIT ISOLADO (Smart Deploy V3).
@@ -29,6 +30,7 @@ export interface IsolatedBuildConfig {
   cpuPercent: number;
   cpusetCpus: string | null;
   maxParallelism: number;
+  cacheMax: string;
   configPath: string;
 }
 
@@ -71,6 +73,7 @@ export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): I
     Math.max(10, envInt("KORRELO_BUILDKIT_CPU_PERCENT", DEFAULT_BUILDER_CPU_PERCENT)),
   );
   const maxParallelism = Math.max(1, envInt("KORRELO_BUILDKIT_MAX_PARALLELISM", 1));
+  const cacheMax = (env.KORRELO_BUILDKIT_CACHE_MAX ?? "2GB").trim() || "2GB";
   const cpuset = (env.KORRELO_BUILDKIT_CPUSET ?? DEFAULT_BUILDER_CPUSET).trim();
   const name =
     env.KORRELO_BUILDKIT_BUILDER?.trim() ||
@@ -82,6 +85,7 @@ export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): I
     cpuPercent,
     cpusetCpus: cpuset.length > 0 ? cpuset : null,
     maxParallelism,
+    cacheMax,
     configPath: path.join(stateDir, `${name}.buildkitd.toml`),
   };
 }
@@ -196,6 +200,7 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     }
 
     const config = this.config;
+    await this.assertCompatibleEnvironment();
     await fs.mkdir(path.dirname(config.configPath), { recursive: true });
     await fs.writeFile(config.configPath, buildkitdConfigToml(config.maxParallelism), {
       encoding: "utf-8",
@@ -302,6 +307,79 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
         (detail ? `; detalhe=${detail}` : ""),
     );
     return { cancelled: removed.exitCode === 0 || verified, reason, verified, detail };
+  }
+
+  /**
+   * Remove SOMENTE cache do builder dedicado, com teto explícito. Nunca toca
+   * nas imagens de produção nem em volumes comerciais.
+   */
+  async pruneCache(): Promise<BuildArtifactPruneOutcome> {
+    const config = this.config;
+    const exists = await this.inspectBuilder(config.name);
+    if (!exists) {
+      return { ok: true, output: "builder isolado ausente; nada a limpar", error: null };
+    }
+    const result = await this.exec(
+      [
+        "buildx",
+        "prune",
+        "--builder",
+        config.name,
+        "--force",
+        "--max-used-space",
+        config.cacheMax,
+        "--timeout",
+        "60s",
+      ],
+      BUILDX_CANCEL_TIMEOUT_MS,
+    );
+    if (result.exitCode !== 0) {
+      return {
+        ok: false,
+        output: this.errorText(result),
+        error: this.errorText(result),
+      };
+    }
+    return {
+      ok: true,
+      output: (result.stdout || result.stderr || "").trim().slice(0, 500) || "cache do builder podado",
+      error: null,
+    };
+  }
+
+  private async assertCompatibleEnvironment(): Promise<void> {
+    const checks: Array<{ label: string; args: string[] }> = [
+      { label: "Docker Engine", args: ["version", "--format", "{{.Server.Version}}"] },
+      { label: "Docker Buildx", args: ["buildx", "version"] },
+      { label: "Docker Compose", args: ["compose", "version"] },
+    ];
+    for (const check of checks) {
+      const result = await this.exec(check.args, BUILDX_INSPECT_TIMEOUT_MS);
+      if (result.exitCode !== 0) {
+        throw new Error(
+          `${check.label} indisponível/incompatível: ${this.errorText(result)}. ` +
+            "O build isolado foi bloqueado; os containers de produção não foram tocados.",
+        );
+      }
+    }
+
+    if (process.platform === "linux") {
+      let controllers = "";
+      try {
+        controllers = await fs.readFile("/sys/fs/cgroup/cgroup.controllers", "utf-8");
+      } catch (error) {
+        throw new Error(
+          "cgroup v2 não pôde ser comprovado em /sys/fs/cgroup/cgroup.controllers " +
+            `(${error instanceof Error ? error.message : String(error)}). ` +
+            "Build bloqueado para não usar isolamento não comprovado.",
+        );
+      }
+      if (!controllers.split(/\s+/).includes("memory")) {
+        throw new Error(
+          "cgroup v2 sem controlador de memória. Build isolado bloqueado; produção não foi tocada.",
+        );
+      }
+    }
   }
 
   private async inspectBuilder(name: string): Promise<boolean> {
