@@ -1,7 +1,7 @@
 # Rascunho — atualização de segurança operacional de builds
 
-Status: **NÃO PUBLICAR**. Depende de validação com Docker real em laboratório
-descartável e aprovação explícita.
+Status: **NÃO PUBLICAR AINDA**. Validado com Docker real em WSL2 descartável.
+Ainda recomendado repetir em VM Linux/host descartável antes do rollout amplo.
 
 ## Release notes (rascunho)
 
@@ -31,17 +31,18 @@ Antes de atualizar:
 Se o builder isolado não puder ser criado, os builds ficam bloqueados. As
 aplicações comerciais continuam rodando com a versão atual.
 
-## Matriz de compatibilidade (a validar no laboratório)
+## Matriz de compatibilidade (validada no laboratório WSL2)
 
 | Componente | Requisito | Status |
 |---|---|---|
-| Docker Engine | Buildx + driver `docker-container` | Pendente de validação real |
-| Docker Compose | v2 com suporte a `BUILDX_BUILDER` | Pendente de validação real |
-| Buildx | driver opts `memory`, `memory-swap`, `cpu-quota`, `cpu-shares`, `cpuset-cpus`, `restart-policy`, `default-load` | Pendente de validação real |
-| Linux | cgroup v2 recomendado | Pendente de validação real |
-| Windows | apenas laboratório WSL2/VM | Não é alvo de produção |
+| Docker Engine | 29.10.1 + Buildx + driver `docker-container` | Validado em WSL2 |
+| Docker Compose | v5.8.1 com suporte a `BUILDX_BUILDER` | Validado em WSL2 |
+| Buildx | v0.39.1; driver opts `memory`, `memory-swap`, `cpu-quota`, `cpu-shares`, `restart-policy`, `default-load` | Validado em WSL2 |
+| BuildKit | v0.35.1 | Validado em WSL2 |
+| Linux | kernel 6.18.58.1 WSL2, cgroup v2 | Validado em WSL2 |
+| VM Linux completa | kernel/cgroup de VPS | Ainda recomendado antes do rollout amplo |
 
-Não declarar compatibilidade validada apenas por testes unitários.
+Evidências: `docs/releases/lab-evidence-2026-12-09.md`.
 
 ## Pré-requisitos de recurso
 
