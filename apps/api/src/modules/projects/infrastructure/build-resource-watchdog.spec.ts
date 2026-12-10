@@ -13,15 +13,15 @@ function provider(overrides: Parameters<typeof safeHostResourceProvider>[0]) {
   });
 }
 
-function cpuSequence(values: number[]) {
+function cpuSequence(values: Array<{ some: number; full: number }>) {
   const base = provider({});
   let index = 0;
   return {
     ...base,
     async getCpuPressure() {
-      const value = values[Math.min(index, values.length - 1)] ?? 0;
+      const value = values[Math.min(index, values.length - 1)] ?? { some: 0, full: 0 };
       index += 1;
-      return { available: true, someAvg10: value, fullAvg10: 0 };
+      return { available: true, someAvg10: value.some, fullAvg10: value.full };
     },
   };
 }
@@ -174,12 +174,54 @@ describe("BuildResourceWatchdog", () => {
     expect(onCritical).not.toHaveBeenCalled();
   });
 
-  it("cancela com PSI de CPU sustentado", async () => {
+  it("não cancela com o PSI de CPU real do incidente (some=60.7 full=0)", async () => {
+    const onCritical = jest.fn();
+    const handle = watchdog.start({
+      provider: provider({
+        cpuPressure: { available: true, someAvg10: 60.7, fullAvg10: 0 },
+      }),
+      minimumMemAvailableMb: 1200,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
+  });
+
+  it("não cancela com CPU some alto esperado durante build em 1 vCPU", async () => {
+    const onCritical = jest.fn();
+    const handle = watchdog.start({
+      provider: cpuSequence([
+        { some: 65, full: 0 },
+        { some: 70, full: 0 },
+        { some: 68, full: 0 },
+        { some: 72, full: 0 },
+      ]),
+      minimumMemAvailableMb: 1200,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
+  });
+
+  it("cancela com PSI de CPU full sustentado (indisponibilidade real)", async () => {
     let reason = "";
     const handle = watchdog.start({
-      provider: cpuSequence([70, 70, 70, 70]),
+      provider: cpuSequence([
+        { some: 90, full: 20 },
+        { some: 95, full: 25 },
+        { some: 98, full: 30 },
+        { some: 99, full: 30 },
+      ]),
       minimumMemAvailableMb: 1200,
-      consecutiveBreaches: 2,
+      cpuConsecutiveBreaches: 3,
       intervalMs: 5,
       onCritical: (value) => {
         reason = value;
@@ -190,19 +232,48 @@ describe("BuildResourceWatchdog", () => {
     handle.stop();
 
     expect(reason).toContain("PSI CPU");
+    expect(reason).toContain("full=");
+    expect(reason).not.toContain("PSI memória");
   });
 
-  it("não cancela com pico transitório de PSI de CPU", async () => {
+  it("não cancela com pico transitório de PSI de CPU full", async () => {
     const onCritical = jest.fn();
     const handle = watchdog.start({
-      provider: cpuSequence([70, 0, 0, 0]),
+      provider: cpuSequence([
+        { some: 90, full: 30 },
+        { some: 20, full: 0 },
+        { some: 10, full: 0 },
+        { some: 5, full: 0 },
+      ]),
       minimumMemAvailableMb: 1200,
-      consecutiveBreaches: 2,
+      cpuConsecutiveBreaches: 3,
       intervalMs: 5,
       onCritical,
     });
 
     await new Promise((resolve) => setTimeout(resolve, 40));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
+  });
+
+  it("não cancela quando a pressão de CPU recupera antes da janela", async () => {
+    const onCritical = jest.fn();
+    const handle = watchdog.start({
+      provider: cpuSequence([
+        { some: 90, full: 20 },
+        { some: 90, full: 20 },
+        { some: 10, full: 0 },
+        { some: 90, full: 20 },
+        { some: 10, full: 0 },
+      ]),
+      minimumMemAvailableMb: 1200,
+      cpuConsecutiveBreaches: 4,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
     handle.stop();
 
     expect(onCritical).not.toHaveBeenCalled();

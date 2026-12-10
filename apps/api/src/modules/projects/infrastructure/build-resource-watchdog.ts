@@ -26,9 +26,9 @@ export interface BuildWatchdogOptions {
   intervalMs?: number;
   consecutiveBreaches?: number;
   minimumMemAvailableMb?: number;
-  /** PSI de CPU sustained; load1 é apenas diagnóstico, nunca gatilho. */
-  cpuSomeAvg10Max?: number;
+  /** PSI de CPU full sustained; some é diagnóstico, não gatilho. */
   cpuFullAvg10Max?: number;
+  cpuConsecutiveBreaches?: number;
   /** PSI de memória do HOST: exige janela sustentada, separada do preflight. */
   memorySomeAvg10Max?: number;
   memoryFullAvg10Max?: number;
@@ -69,9 +69,6 @@ export class BuildResourceWatchdog {
     const minimumMem =
       options.minimumMemAvailableMb ??
       envInt("KORRELO_BUILD_WATCHDOG_MEM_MB", readBuildThresholds().memAvailableMb);
-    const cpuSomeMax =
-      options.cpuSomeAvg10Max ??
-      envNumber("KORRELO_BUILD_WATCHDOG_CPU_PSI_SOME_MAX", 50);
     const cpuFullMax =
       options.cpuFullAvg10Max ??
       envNumber("KORRELO_BUILD_WATCHDOG_CPU_PSI_FULL_MAX", 5);
@@ -84,12 +81,16 @@ export class BuildResourceWatchdog {
     const requiredMemoryBreaches =
       options.memoryConsecutiveBreaches ??
       envInt("KORRELO_BUILD_WATCHDOG_MEMORY_BREACHES", 6);
+    const requiredCpuBreaches =
+      options.cpuConsecutiveBreaches ??
+      envInt("KORRELO_BUILD_WATCHDOG_CPU_BREACHES", 10);
     const log = options.log ?? ((message: string) => this.logger.warn(message));
 
     let stopped = false;
     let trippedReason: string | null = null;
     let breaches = 0;
     let memoryBreaches = 0;
+    let cpuBreaches = 0;
     let inFlight = false;
     let timer: NodeJS.Timeout | undefined;
 
@@ -109,15 +110,28 @@ export class BuildResourceWatchdog {
         if (resources.memAvailableMb !== null && resources.memAvailableMb < minimumMem) {
           reasons.push(`MemAvailable ${resources.memAvailableMb} MB < piso ${minimumMem} MB`);
         }
-        // Load1 NÃO é gatilho: em 1 vCPU ele sobe naturalmente com build e
-        // trabalho de I/O, sem indicar necessariamente CPU saturada. O sinal
-        // correto é PSI de CPU, que mede tempo real de tarefas stalled.
+        // CPU: `some` conta qualquer tarefa esperando CPU, incluindo as do
+        // próprio builder limitado a 60%. Numa VPS de 1 vCPU isso fica alto
+        // durante build legítimo, então `some` é apenas diagnóstico. `full`
+        // só sobe quando TODAS as tarefas ficam paradas por CPU, o que é
+        // indisponibilidade real. Mesmo assim exigimos janela sustentada:
+        // avg10 é média de 10 s e um pico curto não deve cancelar nada.
+        let cpuPsiReason: string | null = null;
         if (resources.cpuPressure.available) {
           const some = resources.cpuPressure.someAvg10 ?? 0;
           const full = resources.cpuPressure.fullAvg10 ?? 0;
-          if (some > cpuSomeMax || full > cpuFullMax) {
-            reasons.push(`PSI CPU some=${some} full=${full} > ${cpuSomeMax}/${cpuFullMax}`);
+          if (full > cpuFullMax) {
+            cpuBreaches += 1;
+            cpuPsiReason = `PSI CPU full=${full} > ${cpuFullMax} (some=${some})`;
+            log(
+              `[build] watchdog: PSI CPU ` +
+                `full elevado; amostra ${cpuBreaches}/${requiredCpuBreaches}`,
+            );
+          } else {
+            cpuBreaches = 0;
           }
+        } else {
+          cpuBreaches = 0;
         }
         const swapPages = resources.swapActivity.available
           ? (resources.swapActivity.swapInDelta ?? 0) + (resources.swapActivity.swapOutDelta ?? 0)
@@ -163,9 +177,14 @@ export class BuildResourceWatchdog {
         const hardTrip = reasons.length > 0 && breaches >= requiredBreaches;
         const memoryTrip =
           memoryPsiReason !== null && memoryBreaches >= requiredMemoryBreaches;
-        if (!hardTrip && !memoryTrip) return;
+        const cpuTrip = cpuPsiReason !== null && cpuBreaches >= requiredCpuBreaches;
+        if (!hardTrip && !memoryTrip && !cpuTrip) return;
 
-        trippedReason = [...reasons, ...(memoryTrip ? [memoryPsiReason!] : [])].join("; ");
+        trippedReason = [
+          ...reasons,
+          ...(memoryTrip ? [memoryPsiReason!] : []),
+          ...(cpuTrip ? [cpuPsiReason!] : []),
+        ].join("; ");
         log(`[build] watchdog CRÍTICO: ${trippedReason}. Cancelando somente o builder isolado.`);
         await options.onCritical(trippedReason);
         stop();

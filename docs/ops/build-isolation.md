@@ -48,8 +48,16 @@ Amostra a cada 2 s, durante o build:
 - disco livre
 
 `load1` é registrado como diagnóstico, não como gatilho: em 1 vCPU ele sobe
-naturalmente com build e I/O. O gatilho de CPU é PSI de CPU sustentado
-(`some`/`full` acima do limite em duas amostras consecutivas).
+naturalmente com build e I/O.
+
+CPU no watchdog usa apenas PSI `full`, com janela sustentada. `some` conta
+qualquer tarefa esperando CPU, incluindo as do próprio builder limitado a 60%,
+e por isso é diagnóstico; numa VPS de 1 vCPU ele fica alto em build legítimo.
+`full` só sobe quando todas as tarefas ficam paradas por CPU:
+
+- `full avg10 > 5%`;
+- 10 amostras consecutivas de 2 s (~20 s), maior que a janela `avg10` de 10 s;
+- um `full = 0` zera a contagem (recuperação).
 
 PSI de memória do host no watchdog usa limites próprios, separados do
 preflight, e exige janela sustentada:
@@ -59,14 +67,20 @@ preflight, e exige janela sustentada:
 - `MemAvailable` e atividade de swap continuam com gatilho mais rápido. O
   preflight de admissão segue conservador; não foi afrouxado.
 
-Duas amostras consecutivas críticas disparam cancelamento. A imagem incompleta
-não é promovida: o runner lança erro antes de staging/promoção.
+`MemAvailable`, swap e disco disparam após amostras consecutivas críticas. A
+imagem incompleta não é promovida: o runner lança erro antes de
+staging/promoção.
 
 Variáveis:
 
 - `KORRELO_BUILD_WATCHDOG_INTERVAL_MS`
 - `KORRELO_BUILD_WATCHDOG_BREACHES`
 - `KORRELO_BUILD_WATCHDOG_MEM_MB`
+- `KORRELO_BUILD_WATCHDOG_CPU_PSI_FULL_MAX`
+- `KORRELO_BUILD_WATCHDOG_CPU_BREACHES`
+- `KORRELO_BUILD_WATCHDOG_MEMORY_PSI_SOME_MAX`
+- `KORRELO_BUILD_WATCHDOG_MEMORY_PSI_FULL_MAX`
+- `KORRELO_BUILD_WATCHDOG_MEMORY_BREACHES`
 
 ## Auto-deploy
 
