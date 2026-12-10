@@ -29,6 +29,10 @@ export interface BuildWatchdogOptions {
   /** PSI de CPU sustained; load1 é apenas diagnóstico, nunca gatilho. */
   cpuSomeAvg10Max?: number;
   cpuFullAvg10Max?: number;
+  /** PSI de memória do HOST: exige janela sustentada, separada do preflight. */
+  memorySomeAvg10Max?: number;
+  memoryFullAvg10Max?: number;
+  memoryConsecutiveBreaches?: number;
   provider?: HostResourceProvider;
 }
 
@@ -71,11 +75,21 @@ export class BuildResourceWatchdog {
     const cpuFullMax =
       options.cpuFullAvg10Max ??
       envNumber("KORRELO_BUILD_WATCHDOG_CPU_PSI_FULL_MAX", 5);
+    const memorySomeMax =
+      options.memorySomeAvg10Max ??
+      envNumber("KORRELO_BUILD_WATCHDOG_MEMORY_PSI_SOME_MAX", 10);
+    const memoryFullMax =
+      options.memoryFullAvg10Max ??
+      envNumber("KORRELO_BUILD_WATCHDOG_MEMORY_PSI_FULL_MAX", 5);
+    const requiredMemoryBreaches =
+      options.memoryConsecutiveBreaches ??
+      envInt("KORRELO_BUILD_WATCHDOG_MEMORY_BREACHES", 6);
     const log = options.log ?? ((message: string) => this.logger.warn(message));
 
     let stopped = false;
     let trippedReason: string | null = null;
     let breaches = 0;
+    let memoryBreaches = 0;
     let inFlight = false;
     let timer: NodeJS.Timeout | undefined;
 
@@ -111,12 +125,26 @@ export class BuildResourceWatchdog {
         if (swapPages !== null && swapPages > thresholds.swapActivityMaxPages) {
           reasons.push(`swap in/out ${swapPages} páginas > ${thresholds.swapActivityMaxPages}`);
         }
+        // PSI de memória do HOST usa janela própria e mais longa que o
+        // preflight. avg10 é uma média de 10 s; duas amostras de 2 s podem
+        // pertencer ao MESMO pico transitório. Só cancelamos após ~12 s de
+        // pressão sustentada (6 amostras) e em nível realmente crítico.
+        let memoryPsiReason: string | null = null;
         if (resources.memoryPressure.available) {
           const some = resources.memoryPressure.someAvg10 ?? 0;
           const full = resources.memoryPressure.fullAvg10 ?? 0;
-          if (some > thresholds.psiMemorySomeMax || full > thresholds.psiMemoryFullMax) {
-            reasons.push(`PSI memória some=${some} full=${full}`);
+          if (some > memorySomeMax || full > memoryFullMax) {
+            memoryBreaches += 1;
+            memoryPsiReason = `PSI memória some=${some} full=${full} > ${memorySomeMax}/${memoryFullMax}`;
+            log(
+              `[build] watchdog: PSI memória elevado; ` +
+                `amostra ${memoryBreaches}/${requiredMemoryBreaches}`,
+            );
+          } else {
+            memoryBreaches = 0;
           }
+        } else {
+          memoryBreaches = 0;
         }
         if (resources.diskAvailableMb !== null && resources.diskAvailableMb < thresholds.diskFreeMb) {
           reasons.push(`disco ${resources.diskAvailableMb} MB < ${thresholds.diskFreeMb} MB`);
@@ -124,16 +152,20 @@ export class BuildResourceWatchdog {
 
         if (reasons.length === 0) {
           breaches = 0;
-          return;
+        } else {
+          breaches += 1;
+          log(
+            `[build] watchdog: pressão detectada (${reasons.join("; ")}); ` +
+              `amostra ${breaches}/${requiredBreaches}`,
+          );
         }
-        breaches += 1;
-        log(
-          `[build] watchdog: pressão detectada (${reasons.join("; ")}); ` +
-            `amostra ${breaches}/${requiredBreaches}`,
-        );
-        if (breaches < requiredBreaches) return;
 
-        trippedReason = reasons.join("; ");
+        const hardTrip = reasons.length > 0 && breaches >= requiredBreaches;
+        const memoryTrip =
+          memoryPsiReason !== null && memoryBreaches >= requiredMemoryBreaches;
+        if (!hardTrip && !memoryTrip) return;
+
+        trippedReason = [...reasons, ...(memoryTrip ? [memoryPsiReason!] : [])].join("; ");
         log(`[build] watchdog CRÍTICO: ${trippedReason}. Cancelando somente o builder isolado.`);
         await options.onCritical(trippedReason);
         stop();

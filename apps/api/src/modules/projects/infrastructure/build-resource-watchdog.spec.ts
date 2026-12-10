@@ -26,6 +26,19 @@ function cpuSequence(values: number[]) {
   };
 }
 
+function memorySequence(values: Array<{ some: number; full: number }>) {
+  const base = provider({});
+  let index = 0;
+  return {
+    ...base,
+    async getMemoryPressure() {
+      const value = values[Math.min(index, values.length - 1)] ?? { some: 0, full: 0 };
+      index += 1;
+      return { available: true, someAvg10: value.some, fullAvg10: value.full };
+    },
+  };
+}
+
 describe("BuildResourceWatchdog", () => {
   const watchdog = new BuildResourceWatchdog();
 
@@ -52,10 +65,10 @@ describe("BuildResourceWatchdog", () => {
     let reason = "";
     const handle = watchdog.start({
       provider: provider({
-        memoryPressure: { available: true, someAvg10: 4, fullAvg10: 0.5 },
+        memoryPressure: { available: true, someAvg10: 20, fullAvg10: 10 },
       }),
       minimumMemAvailableMb: 1200,
-      consecutiveBreaches: 1,
+      memoryConsecutiveBreaches: 1,
       intervalMs: 5,
       onCritical: (value) => {
         reason = value;
@@ -63,6 +76,61 @@ describe("BuildResourceWatchdog", () => {
     });
 
     await new Promise((resolve) => setTimeout(resolve, 20));
+    handle.stop();
+
+    expect(reason).toContain("PSI memória");
+  });
+
+  it("não cancela com PSI de memória baixo do incidente (1.48/1.33)", async () => {
+    const onCritical = jest.fn();
+    const handle = watchdog.start({
+      provider: provider({
+        memoryPressure: { available: true, someAvg10: 1.48, fullAvg10: 1.33 },
+      }),
+      minimumMemAvailableMb: 1200,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
+  });
+
+  it("não cancela com pico transitório de PSI de memória", async () => {
+    const onCritical = jest.fn();
+    const handle = watchdog.start({
+      provider: memorySequence([
+        { some: 20, full: 10 },
+        { some: 0, full: 0 },
+        { some: 0, full: 0 },
+      ]),
+      minimumMemAvailableMb: 1200,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
+  });
+
+  it("cancela com PSI de memória sustentado", async () => {
+    let reason = "";
+    const handle = watchdog.start({
+      provider: provider({
+        memoryPressure: { available: true, someAvg10: 20, fullAvg10: 10 },
+      }),
+      minimumMemAvailableMb: 1200,
+      intervalMs: 5,
+      onCritical: (value) => {
+        reason = value;
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 70));
     handle.stop();
 
     expect(reason).toContain("PSI memória");

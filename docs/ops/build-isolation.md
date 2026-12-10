@@ -51,6 +51,14 @@ Amostra a cada 2 s, durante o build:
 naturalmente com build e I/O. O gatilho de CPU é PSI de CPU sustentado
 (`some`/`full` acima do limite em duas amostras consecutivas).
 
+PSI de memória do host no watchdog usa limites próprios, separados do
+preflight, e exige janela sustentada:
+
+- `some avg10 > 10%` ou `full avg10 > 5%`;
+- 6 amostras consecutivas de 2 s (~12 s), mais longas que a janela avg10 de 10 s;
+- `MemAvailable` e atividade de swap continuam com gatilho mais rápido. O
+  preflight de admissão segue conservador; não foi afrouxado.
+
 Duas amostras consecutivas críticas disparam cancelamento. A imagem incompleta
 não é promovida: o runner lança erro antes de staging/promoção.
 
