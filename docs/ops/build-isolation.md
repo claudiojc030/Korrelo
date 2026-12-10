@@ -42,10 +42,14 @@ volume, rede ou banco.
 Amostra a cada 2 s, durante o build:
 
 - `MemAvailable`
-- load average
 - atividade de swap
 - PSI de memória
+- PSI de CPU (sustentado)
 - disco livre
+
+`load1` é registrado como diagnóstico, não como gatilho: em 1 vCPU ele sobe
+naturalmente com build e I/O. O gatilho de CPU é PSI de CPU sustentado
+(`some`/`full` acima do limite em duas amostras consecutivas).
 
 Duas amostras consecutivas críticas disparam cancelamento. A imagem incompleta
 não é promovida: o runner lança erro antes de staging/promoção.

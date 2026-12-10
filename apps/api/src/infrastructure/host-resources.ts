@@ -47,6 +47,8 @@ export interface HostResources {
   diskAvailableMb: number | null;
   swapActivity: SwapActivity;
   memoryPressure: MemoryPressure;
+  /** PSI de CPU (/proc/pressure/cpu); disponibilidade depende do kernel. */
+  cpuPressure: MemoryPressure;
 }
 
 export interface HostResourceThresholds {
@@ -64,6 +66,8 @@ export interface HostResourceProvider {
   getDiskFreeMb(): Promise<number | null>;
   getSwapActivity(options?: { sampleMs?: number }): Promise<SwapActivity>;
   getMemoryPressure(): Promise<MemoryPressure>;
+  /** PSI de CPU; opcional para providers/testes antigos. */
+  getCpuPressure?(): Promise<MemoryPressure>;
   /**
    * Consumo REAL (MB) dos containers informados, lido com `docker stats`
    * (somente leitura, fora dos cgroups). `null` = não foi possível medir -
@@ -254,6 +258,15 @@ export const realHostResourceProvider: HostResourceProvider = {
       return { available: false, someAvg10: null, fullAvg10: null };
     }
   },
+  async getCpuPressure() {
+    try {
+      const parsed = parsePsiMemory(readFileSync("/proc/pressure/cpu", "utf-8"));
+      if (!parsed) return { available: false, someAvg10: null, fullAvg10: null };
+      return { available: true, someAvg10: parsed.someAvg10, fullAvg10: parsed.fullAvg10 };
+    } catch {
+      return { available: false, someAvg10: null, fullAvg10: null };
+    }
+  },
   async getContainerMemoryUsageMb(containerNames: string[]) {
     if (containerNames.length === 0) return 0;
     try {
@@ -297,6 +310,7 @@ export function safeHostResourceProvider(
     diskFreeMb?: number;
     swapActivity?: SwapActivity;
     memoryPressure?: MemoryPressure;
+    cpuPressure?: MemoryPressure;
     /** Consumo REAL dos containers de produção (null = desconhecido). */
     containerMemoryUsageMb?: number | null;
   } = {},
@@ -310,6 +324,7 @@ export function safeHostResourceProvider(
     diskFreeMb: 20 * 1024,
     swapActivity: { available: true, swapInDelta: 0, swapOutDelta: 0 } as SwapActivity,
     memoryPressure: { available: true, someAvg10: 0, fullAvg10: 0 } as MemoryPressure,
+    cpuPressure: { available: true, someAvg10: 0, fullAvg10: 0 } as MemoryPressure,
     containerMemoryUsageMb: null as number | null,
     ...overrides,
   };
@@ -333,6 +348,9 @@ export function safeHostResourceProvider(
     },
     async getMemoryPressure() {
       return values.memoryPressure;
+    },
+    async getCpuPressure() {
+      return values.cpuPressure;
     },
     async getContainerMemoryUsageMb() {
       return values.containerMemoryUsageMb;
@@ -366,6 +384,7 @@ export async function readHostResources({
     diskAvailableMb: diskFreeMb,
     swapActivity: { available: false, swapInDelta: null, swapOutDelta: null },
     memoryPressure: { available: false, someAvg10: null, fullAvg10: null },
+    cpuPressure: { available: false, someAvg10: null, fullAvg10: null },
   };
 
   // A atividade de swap e o PSI só são medidos quando a swap usada está
@@ -373,6 +392,9 @@ export async function readHostResources({
   if (measureSwapActivity) {
     resources.swapActivity = await provider.getSwapActivity({ sampleMs: swapActivitySampleMs });
     resources.memoryPressure = await provider.getMemoryPressure();
+    if (provider.getCpuPressure) {
+      resources.cpuPressure = await provider.getCpuPressure();
+    }
   }
 
   return resources;

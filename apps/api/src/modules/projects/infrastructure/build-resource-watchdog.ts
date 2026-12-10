@@ -26,6 +26,9 @@ export interface BuildWatchdogOptions {
   intervalMs?: number;
   consecutiveBreaches?: number;
   minimumMemAvailableMb?: number;
+  /** PSI de CPU sustained; load1 é apenas diagnóstico, nunca gatilho. */
+  cpuSomeAvg10Max?: number;
+  cpuFullAvg10Max?: number;
   provider?: HostResourceProvider;
 }
 
@@ -38,6 +41,13 @@ function envInt(name: string, fallback: number): number {
   const raw = process.env[name];
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function envNumber(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number.parseFloat(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
@@ -55,6 +65,12 @@ export class BuildResourceWatchdog {
     const minimumMem =
       options.minimumMemAvailableMb ??
       envInt("KORRELO_BUILD_WATCHDOG_MEM_MB", readBuildThresholds().memAvailableMb);
+    const cpuSomeMax =
+      options.cpuSomeAvg10Max ??
+      envNumber("KORRELO_BUILD_WATCHDOG_CPU_PSI_SOME_MAX", 50);
+    const cpuFullMax =
+      options.cpuFullAvg10Max ??
+      envNumber("KORRELO_BUILD_WATCHDOG_CPU_PSI_FULL_MAX", 5);
     const log = options.log ?? ((message: string) => this.logger.warn(message));
 
     let stopped = false;
@@ -79,8 +95,15 @@ export class BuildResourceWatchdog {
         if (resources.memAvailableMb !== null && resources.memAvailableMb < minimumMem) {
           reasons.push(`MemAvailable ${resources.memAvailableMb} MB < piso ${minimumMem} MB`);
         }
-        if (resources.load1 !== null && resources.load1 > thresholds.load1Max) {
-          reasons.push(`load1 ${resources.load1} > ${thresholds.load1Max}`);
+        // Load1 NÃO é gatilho: em 1 vCPU ele sobe naturalmente com build e
+        // trabalho de I/O, sem indicar necessariamente CPU saturada. O sinal
+        // correto é PSI de CPU, que mede tempo real de tarefas stalled.
+        if (resources.cpuPressure.available) {
+          const some = resources.cpuPressure.someAvg10 ?? 0;
+          const full = resources.cpuPressure.fullAvg10 ?? 0;
+          if (some > cpuSomeMax || full > cpuFullMax) {
+            reasons.push(`PSI CPU some=${some} full=${full} > ${cpuSomeMax}/${cpuFullMax}`);
+          }
         }
         const swapPages = resources.swapActivity.available
           ? (resources.swapActivity.swapInDelta ?? 0) + (resources.swapActivity.swapOutDelta ?? 0)

@@ -7,9 +7,23 @@ function provider(overrides: Parameters<typeof safeHostResourceProvider>[0]) {
     load1: 0.1,
     swapActivity: { available: true, swapInDelta: 0, swapOutDelta: 0 },
     memoryPressure: { available: true, someAvg10: 0, fullAvg10: 0 },
+    cpuPressure: { available: true, someAvg10: 0, fullAvg10: 0 },
     diskFreeMb: 20 * 1024,
     ...overrides,
   });
+}
+
+function cpuSequence(values: number[]) {
+  const base = provider({});
+  let index = 0;
+  return {
+    ...base,
+    async getCpuPressure() {
+      const value = values[Math.min(index, values.length - 1)] ?? 0;
+      index += 1;
+      return { available: true, someAvg10: value, fullAvg10: 0 };
+    },
+  };
 }
 
 describe("BuildResourceWatchdog", () => {
@@ -54,11 +68,11 @@ describe("BuildResourceWatchdog", () => {
     expect(reason).toContain("PSI memória");
   });
 
-  it("dispara com load e atividade de swap acima do limite", async () => {
+  it("dispara com atividade de swap acima do limite, sem depender de load", async () => {
     let reason = "";
     const handle = watchdog.start({
       provider: provider({
-        load1: 2.5,
+        load1: 0.1,
         swapActivity: { available: true, swapInDelta: 400, swapOutDelta: 400 },
       }),
       minimumMemAvailableMb: 1200,
@@ -72,8 +86,58 @@ describe("BuildResourceWatchdog", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     handle.stop();
 
-    expect(reason).toContain("load1");
     expect(reason).toContain("swap in/out");
+    expect(reason).not.toContain("load1");
+  });
+
+  it("não cancela por pico transitório de load1 em 1 vCPU", async () => {
+    const onCritical = jest.fn();
+    const handle = watchdog.start({
+      provider: provider({ load1: 1.73, cpuPressure: { available: true, someAvg10: 2, fullAvg10: 0 } }),
+      minimumMemAvailableMb: 1200,
+      consecutiveBreaches: 2,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
+  });
+
+  it("cancela com PSI de CPU sustentado", async () => {
+    let reason = "";
+    const handle = watchdog.start({
+      provider: cpuSequence([70, 70, 70, 70]),
+      minimumMemAvailableMb: 1200,
+      consecutiveBreaches: 2,
+      intervalMs: 5,
+      onCritical: (value) => {
+        reason = value;
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    handle.stop();
+
+    expect(reason).toContain("PSI CPU");
+  });
+
+  it("não cancela com pico transitório de PSI de CPU", async () => {
+    const onCritical = jest.fn();
+    const handle = watchdog.start({
+      provider: cpuSequence([70, 0, 0, 0]),
+      minimumMemAvailableMb: 1200,
+      consecutiveBreaches: 2,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
   });
 
   it("não dispara em host saudável", async () => {
