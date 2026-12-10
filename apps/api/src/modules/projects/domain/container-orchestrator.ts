@@ -207,6 +207,8 @@ export interface ContainerOrchestrator {
   buildCandidate?(config: DeployConfig): Promise<string>;
   /** Cancela SOMENTE o builder isolado; nunca produção/daemon. */
   cancelBuild?(): Promise<unknown>;
+  /** Amostra somente-leitura do cgroup do builder (métricas do build). */
+  readBuildCgroup?(): Promise<import("../infrastructure/build-cgroup").BuildCgroupSample | null>;
   /**
    * FASE 2 do pipeline sequencial: sobe SOMENTE o staging a partir da imagem
    * já construída (`up --no-build --no-deps app_staging`). Nunca builda.

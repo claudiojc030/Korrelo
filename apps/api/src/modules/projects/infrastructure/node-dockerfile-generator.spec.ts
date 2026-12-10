@@ -34,6 +34,8 @@ describe("NodeDockerfileGenerator (imagem base)", () => {
     expect(dockerfile).toContain("npm ci");
     expect(dockerfile).toContain("npm prune --omit=dev");
     expect(dockerfile).toContain("--max-old-space-size=700");
+    expect(dockerfile).toContain("NEXT_TELEMETRY_DISABLED=1");
+    expect(dockerfile).toContain("ENV CI=1");
     expect(dockerfile).toContain("EXPOSE 3000");
   });
 });

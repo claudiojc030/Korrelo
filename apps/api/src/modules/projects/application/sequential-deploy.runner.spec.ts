@@ -105,6 +105,8 @@ describe("SequentialDeployRunner", () => {
     expect(orchestrator.startStaging).toHaveBeenCalledTimes(1);
     expect(orchestrator.imageId).toHaveBeenCalledTimes(2);
     expect(calls).toEqual(["wait", "build", "image", "wait", "staging", "image", "container"]);
+    expect(result.buildLog).toContain("[build] telemetria:");
+    expect(result.buildTelemetry?.outcome).toBe("completed");
     expect(preflight.waitForSafeHost).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({ phase: "build", requiredMemoryMb: 1024, stagingReservationMb: 0 }),

@@ -43,9 +43,10 @@ Amostra a cada 2 s, durante o build:
 
 - `MemAvailable`
 - atividade de swap
-- PSI de memória
+- PSI de memória do host
 - PSI de CPU (sustentado)
 - disco livre
+- cgroup do builder: `memory.current`, `memory.peak`, `memory.max`, `memory.events`, `memory.pressure`, `cpu.stat`
 
 `load1` é registrado como diagnóstico, não como gatilho: em 1 vCPU ele sobe
 naturalmente com build e I/O.
@@ -59,17 +60,47 @@ e por isso é diagnóstico; numa VPS de 1 vCPU ele fica alto em build legítimo.
 - 10 amostras consecutivas de 2 s (~20 s), maior que a janela `avg10` de 10 s;
 - um `full = 0` zera a contagem (recuperação).
 
-PSI de memória do host no watchdog usa limites próprios, separados do
-preflight, e exige janela sustentada:
+PSI de memória é **global**. O watchdog compara host e cgroup para não matar
+build legítimo cujo reclaim está confinado ao builder:
 
-- `some avg10 > 10%` ou `full avg10 > 5%`;
-- 6 amostras consecutivas de 2 s (~12 s), mais longas que a janela avg10 de 10 s;
-- `MemAvailable` e atividade de swap continuam com gatilho mais rápido. O
-  preflight de admissão segue conservador; não foi afrouxado.
+- `some avg10 > 10%` ou `full avg10 > 5%` inicia a janela;
+- cancela após 6 amostras se houver corroboração do host:
+  - `MemAvailable` perto do piso (`piso + 256 MB`), ou
+  - queda de `MemAvailable >= 200 MB` dentro da janela, ou
+  - atividade de swap acima do limite, ou
+  - OOM no cgroup do builder;
+- PSI global alto **sem** corroboração e com builder pressionado é registrado
+  como contenção interna e não cancela;
+- PSI `full` crítico persistente (>5% por 30 amostras, ~60 s) cancela mesmo sem
+  corroboração, alinhado ao critério operacional de 1 minuto;
+- OOM no builder (`memory.events.oom`/`oom_kill`) cancela imediatamente e falha
+  o build de forma controlada.
 
-`MemAvailable`, swap e disco disparam após amostras consecutivas críticas. A
-imagem incompleta não é promovida: o runner lança erro antes de
-staging/promoção.
+`MemAvailable` abaixo do piso, swap e disco continuam com gatilho rápido.
+
+### Telemetria por build
+
+Cada build registra no log do deploy:
+
+- duração e número de amostras;
+- menor `MemAvailable`, picos de PSI do host;
+- pico de memória do builder (`memory.peak`), limite (`memory.max`);
+- `oom`/`oom_kill` do cgroup;
+- picos de PSI do builder;
+- throttling de CPU (`nr_throttled`, `throttled_usec`);
+- motivo do cancelamento.
+
+A linha `[build] telemetria: {...}` é persistida no `DeployRecord` junto com o
+log do build.
+
+### Orçamento do build
+
+- O preflight usa o limite REAL do builder (`KORRELO_BUILDKIT_MEMORY_MB`) somado
+  a recursos auxiliares (`KORRELO_BUILD_AUX_MEMORY_MB`, padrão 256 MB).
+- O heap do build vem do limite do builder (`KORRELO_BUILD_HEAP_RATIO`, padrão
+  0.75), nunca do limite de staging.
+- `KORRELO_BUILD_MEMORY_REQUIREMENT_MB` pode elevar o requisito, nunca reduzi-lo
+  abaixo do builder + auxiliares.
 
 Variáveis:
 
@@ -81,6 +112,12 @@ Variáveis:
 - `KORRELO_BUILD_WATCHDOG_MEMORY_PSI_SOME_MAX`
 - `KORRELO_BUILD_WATCHDOG_MEMORY_PSI_FULL_MAX`
 - `KORRELO_BUILD_WATCHDOG_MEMORY_BREACHES`
+- `KORRELO_BUILD_WATCHDOG_MEMORY_CRITICAL_BREACHES`
+- `KORRELO_BUILD_WATCHDOG_MEMORY_GUARD_MB`
+- `KORRELO_BUILD_WATCHDOG_MEMORY_TREND_DROP_MB`
+- `KORRELO_BUILD_WATCHDOG_BUILDER_RATIO`
+- `KORRELO_BUILD_AUX_MEMORY_MB`
+- `KORRELO_BUILD_HEAP_RATIO`
 
 ## Auto-deploy
 

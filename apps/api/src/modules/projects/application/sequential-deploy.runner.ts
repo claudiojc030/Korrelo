@@ -1,5 +1,11 @@
 import type { DeployConfig } from "../domain/container-orchestrator";
 import type { BuildResourceWatchdog } from "../infrastructure/build-resource-watchdog";
+import type { BuildCgroupSample } from "../infrastructure/build-cgroup";
+import {
+  BuildTelemetryRecorder,
+  formatBuildTelemetry,
+  type BuildTelemetrySummary,
+} from "../infrastructure/build-telemetry";
 import { readBuildThresholds } from "../../../infrastructure/host-resources";
 
 /**
@@ -21,6 +27,8 @@ export interface SequentialPhaseOrchestrator {
   buildCandidate(config: DeployConfig): Promise<string>;
   /** Cancela SOMENTE o builder isolado; nunca produção/daemon. */
   cancelBuild?(): Promise<unknown>;
+  /** Amostra somente-leitura do cgroup do builder; nunca toca produção. */
+  readBuildCgroup?(): Promise<BuildCgroupSample | null>;
   startStaging(config: DeployConfig): Promise<string>;
   imageId(reference: string): Promise<string | null>;
   containerImageId(containerName: string): Promise<string | null>;
@@ -66,6 +74,8 @@ export interface SequentialPrepareResult {
   stagingLog: string;
   buildDurationMs: number;
   stagingWaitSec: number;
+  /** Resumo do host + cgroup do build, persistido no log do deploy. */
+  buildTelemetry?: BuildTelemetrySummary;
 }
 
 export type SequentialPhaseFailure = "preflight-build" | "build" | "image-missing" | "preflight-staging" | "staging" | "image-changed";
@@ -131,6 +141,7 @@ export class SequentialDeployRunner {
     let buildLog = "";
     let buildDurationMs = 0;
     let builtImageId: string | null = null;
+    let buildTelemetry: BuildTelemetrySummary | undefined;
 
     if (reused) {
       builtImageId = await this.orchestrator.imageId(reference);
@@ -164,12 +175,20 @@ export class SequentialDeployRunner {
 
       const buildStartedAt = Date.now();
       let watchdogCancelReason: string | null = null;
+      let telemetryLine = "";
+      const telemetry = new BuildTelemetryRecorder();
       const buildPromise = this.orchestrator.buildCandidate(input.config);
       const canCancelBuild = typeof this.orchestrator.cancelBuild === "function";
+      const cgroupProvider =
+        typeof this.orchestrator.readBuildCgroup === "function"
+          ? () => this.orchestrator.readBuildCgroup!()
+          : undefined;
       const watchdogHandle =
         this.watchdog && canCancelBuild
           ? this.watchdog.start({
               log: input.log,
+              telemetry,
+              cgroupProvider,
               minimumMemAvailableMb: Math.max(
                 input.buildRequirementMb,
                 readBuildThresholds().memAvailableMb,
@@ -191,6 +210,8 @@ export class SequentialDeployRunner {
         buildLog = await buildPromise;
       } catch (error) {
         watchdogHandle?.stop();
+        telemetry.finish("failed", error instanceof Error ? error.message : String(error));
+        telemetryLine = formatBuildTelemetry(telemetry.summary());
         // Timeout do cliente não garante que o BuildKit parou. Em QUALQUER
         // falha, remove o builder isolado para encerrar trabalho pesado.
         if (!watchdogCancelReason && canCancelBuild) {
@@ -208,23 +229,27 @@ export class SequentialDeployRunner {
           throw new SequentialDeployError(
             "build",
             `Build interrompido pelo watchdog para proteger a VPS: ${watchdogCancelReason}. ` +
-              "Nenhum container de produção foi tocado.",
+              `Nenhum container de produção foi tocado.\n${telemetryLine}`,
           );
         }
         throw new SequentialDeployError(
           "build",
-          `Build falhou antes de qualquer container: ${error instanceof Error ? error.message : String(error)}`,
+          `Build falhou antes de qualquer container: ${error instanceof Error ? error.message : String(error)}\n${telemetryLine}`,
         );
       } finally {
         watchdogHandle?.stop();
+        telemetry.finish("completed", null);
+        if (!telemetryLine) telemetryLine = formatBuildTelemetry(telemetry.summary());
       }
       if (watchdogCancelReason) {
         throw new SequentialDeployError(
           "build",
           `Build interrompido pelo watchdog para proteger a VPS: ${watchdogCancelReason}. ` +
-            "Nenhum container de produção foi tocado.",
+            `Nenhum container de produção foi tocado.\n${telemetryLine}`,
         );
       }
+      buildLog = `${buildLog}\n${telemetryLine}`;
+      buildTelemetry = telemetry.summary();
       buildDurationMs = Date.now() - buildStartedAt;
 
       builtImageId = await this.orchestrator.imageId(reference);
@@ -292,6 +317,7 @@ export class SequentialDeployRunner {
       stagingLog,
       buildDurationMs,
       stagingWaitSec: stagingWait.waitedSec,
+      buildTelemetry,
     };
   }
 

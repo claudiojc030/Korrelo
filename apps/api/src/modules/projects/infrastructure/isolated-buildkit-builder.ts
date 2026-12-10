@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { runCommand } from "../../../infrastructure/command-runner";
 import type { BuildArtifactPruneOutcome } from "../domain/container-orchestrator";
+import { BuildCgroupReader, type BuildCgroupSample } from "./build-cgroup";
 
 /**
  * BUILDER BUILDKIT ISOLADO (Smart Deploy V3).
@@ -52,8 +53,8 @@ export interface BuildCancelResult {
   detail: string;
 }
 
-function envInt(name: string, fallback: number): number {
-  const raw = process.env[name];
+function envIntFrom(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -67,12 +68,12 @@ export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): I
     1536,
     Math.max(512, Math.floor(totalMemMb * 0.25)),
   );
-  const memoryMb = envInt("KORRELO_BUILDKIT_MEMORY_MB", safeDefaultMemory);
+  const memoryMb = envIntFrom(env, "KORRELO_BUILDKIT_MEMORY_MB", safeDefaultMemory);
   const cpuPercent = Math.min(
     95,
-    Math.max(10, envInt("KORRELO_BUILDKIT_CPU_PERCENT", DEFAULT_BUILDER_CPU_PERCENT)),
+    Math.max(10, envIntFrom(env, "KORRELO_BUILDKIT_CPU_PERCENT", DEFAULT_BUILDER_CPU_PERCENT)),
   );
-  const maxParallelism = Math.max(1, envInt("KORRELO_BUILDKIT_MAX_PARALLELISM", 1));
+  const maxParallelism = Math.max(1, envIntFrom(env, "KORRELO_BUILDKIT_MAX_PARALLELISM", 1));
   const cacheMax = (env.KORRELO_BUILDKIT_CACHE_MAX ?? "2GB").trim() || "2GB";
   const cpuset = (env.KORRELO_BUILDKIT_CPUSET ?? DEFAULT_BUILDER_CPUSET).trim();
   const name =
@@ -88,6 +89,32 @@ export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): I
     cacheMax,
     configPath: path.join(stateDir, `${name}.buildkitd.toml`),
   };
+}
+
+export function computeBuildHeapMb(
+  builderMemoryMb: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  // O heap do Node é apenas parte do build: webpack/Next, source maps, cache e
+  // buffers do sistema também vivem no cgroup. 75% deixa margem para isso sem
+  // usar o orçamento de staging como teto (erro antigo do gerador).
+  const raw = Number.parseFloat(env.KORRELO_BUILD_HEAP_RATIO ?? "");
+  const ratio = Number.isFinite(raw) && raw > 0 ? Math.min(0.9, Math.max(0.5, raw)) : 0.75;
+  return Math.max(512, Math.min(builderMemoryMb, Math.floor(builderMemoryMb * ratio)));
+}
+
+/**
+ * Requisito de MemAvailable para a fase de build.
+ *
+ * É o limite REAL do builder + recursos auxiliares (dockerd/containerd, page
+ * cache da exportação/load), nunca um valor fixo independente da configuração.
+ * O preflight ainda soma a margem de segurança por cima.
+ */
+export function readBuildMemoryRequirementMb(env: NodeJS.ProcessEnv = process.env): number {
+  const config = readIsolatedBuildConfig(env);
+  const auxiliaryMb = envIntFrom(env, "KORRELO_BUILD_AUX_MEMORY_MB", 256);
+  const explicit = envIntFrom(env, "KORRELO_BUILD_MEMORY_REQUIREMENT_MB", 0);
+  return Math.max(config.memoryMb + auxiliaryMb, explicit);
 }
 
 export function buildkitdConfigToml(maxParallelism: number): string {
@@ -152,6 +179,8 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
   private readonly logger = new Logger(IsolatedBuildKitBuilder.name);
   private ensured: IsolatedBuildContext | null = null;
   private commands: BuilderCommandRunner;
+  private cgroupReader: BuildCgroupReader | null = null;
+  private cgroupReaderName: string | null = null;
 
   constructor() {
     this.commands = defaultRunner;
@@ -183,6 +212,25 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
 
   get config(): IsolatedBuildConfig {
     return readIsolatedBuildConfig();
+  }
+
+  /**
+   * Leitor somente-leitura do cgroup do container do builder. O caminho é
+   * resolvido em tempo de execução (o builder pode ser recriado).
+   */
+  createCgroupReader(): BuildCgroupReader {
+    const config = this.config;
+    if (!this.cgroupReader || this.cgroupReaderName !== config.name) {
+      this.cgroupReaderName = config.name;
+      this.cgroupReader = new BuildCgroupReader({
+        containerName: builderContainerName(config.name),
+      });
+    }
+    return this.cgroupReader;
+  }
+
+  async sampleCgroup(): Promise<BuildCgroupSample> {
+    return this.createCgroupReader().sample();
   }
 
   /**

@@ -561,6 +561,12 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
     return this.isolatedBuilder.cancel("watchdog de recursos do build");
   }
 
+  /** Amostra somente-leitura do cgroup do builder; nunca toca produção. */
+  async readBuildCgroup() {
+    if (!this.isolatedBuilder) return null;
+    return this.isolatedBuilder.sampleCgroup();
+  }
+
   /**
    * GUARDA DE PRODUÇÃO (Wave 2.1, Objetivo 10).
    *

@@ -99,8 +99,12 @@ export class NodeDockerfileGenerator implements DockerfileGenerator {
       "WORKDIR /app",
       // Teto de heap do build: o build NÃO roda dentro do mem_limit do
       // container, então sem este limite ele pode consumir a RAM inteira da
-      // VPS (e derrubar o que está rodando).
+      // VPS (e derrubar o que está rodando). O valor vem do limite REAL do
+      // builder, nunca do orçamento de staging.
       `ENV NODE_OPTIONS="--max-old-space-size=${buildMemoryMb}"`,
+      // Telemetria do Next escreve em disco/rede e não ajuda o build offline.
+      "ENV NEXT_TELEMETRY_DISABLED=1",
+      "ENV CI=1",
       "COPY --from=deps /app/node_modules ./node_modules",
       "COPY . .",
     ];

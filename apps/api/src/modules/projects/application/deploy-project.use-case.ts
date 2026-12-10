@@ -34,6 +34,11 @@ import {
 } from "../../github/domain/github-installation.repository";
 import { PortAllocator } from "../infrastructure/port-allocator";
 import { DockerComposeFileBuilder } from "../infrastructure/docker-compose-file-builder";
+import {
+  computeBuildHeapMb,
+  readBuildMemoryRequirementMb,
+  readIsolatedBuildConfig,
+} from "../infrastructure/isolated-buildkit-builder";
 import { computeBuildFingerprint } from "../infrastructure/build-fingerprint";
 import {
   getProjectSecretsDir,
@@ -421,7 +426,7 @@ export class DeployProjectUseCase {
       if (!hasCustomDockerfile) {
         const { dockerfile, dockerignore: generatedIgnore } = this.dockerfileGenerator.generate(stack, {
           useCacheMounts: await this.orchestrator.supportsBuildKit(),
-          buildMemoryMb: plan.stagingLimitMb,
+          buildMemoryMb: computeBuildHeapMb(readIsolatedBuildConfig().memoryMb),
         });
         await fs.writeFile(dockerfilePath, dockerfile, "utf-8");
         if (!(await fileExists(path.join(projectPath, ".dockerignore")))) {
@@ -601,7 +606,7 @@ export class DeployProjectUseCase {
             productionLimitMb: plan.productionLimitMb,
             productionContainerName: project.containerName,
             productionImage: project.currentImage,
-            buildRequirementMb: 1024,
+            buildRequirementMb: readBuildMemoryRequirementMb(),
             stagingRequirementMb: plan.stagingLimitMb,
             log: (message) => this.deployLogger.log("staging-start", context, message),
           });

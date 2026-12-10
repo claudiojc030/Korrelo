@@ -1,8 +1,8 @@
 import { BuildResourceWatchdog } from "./build-resource-watchdog";
+import type { BuildCgroupSample } from "./build-cgroup";
 import { safeHostResourceProvider } from "../../../infrastructure/host-resources";
 
-function provider(overrides: Parameters<typeof safeHostResourceProvider>[0]) {
-  return safeHostResourceProvider({
+function provider(overrides: Parameters<typeof safeHostResourceProvider>[0]) {  return safeHostResourceProvider({
     memAvailableMb: 4096,
     load1: 0.1,
     swapActivity: { available: true, swapInDelta: 0, swapOutDelta: 0 },
@@ -39,6 +39,41 @@ function memorySequence(values: Array<{ some: number; full: number }>) {
   };
 }
 
+function cgroup(overrides: Partial<BuildCgroupSample> = {}): BuildCgroupSample {  return {
+    available: true,
+    containerId: "builder-container",
+    cgroupPath: "/sys/fs/cgroup/system.slice/docker-builder.scope",
+    memoryCurrentMb: 700,
+    memoryPeakMb: 950,
+    memoryMaxMb: 1024,
+    memoryHighMb: null,
+    memoryEvents: { low: 0, high: 1, max: 0, oom: 0, oomKill: 0, oomGroupKill: 0 },
+    memoryPressure: { available: true, someAvg10: 20, fullAvg10: 8 },
+    cpuStat: { usageUsec: 1_000_000, nrPeriods: 100, nrThrottled: 20, throttledUsec: 500_000 },
+    ...overrides,
+  };
+}
+
+function memSequence(values: number[]) {
+  const base = provider({});
+  let index = 0;
+  return {
+    ...base,
+    async getMemInfo() {
+      const memAvailableMb = values[Math.min(index, values.length - 1)] ?? values[values.length - 1];
+      index += 1;
+      return { memTotalMb: 4096, memAvailableMb, swapTotalMb: 2048, swapUsedMb: 0 };
+    },
+  };
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate() && Date.now() - startedAt < timeoutMs) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 describe("BuildResourceWatchdog", () => {
   const watchdog = new BuildResourceWatchdog();
 
@@ -61,10 +96,11 @@ describe("BuildResourceWatchdog", () => {
     expect(handle.tripped()).toContain("MemAvailable");
   });
 
-  it("dispara com PSI de memória em pressão", async () => {
+  it("dispara com PSI de memória corroborado por MemAvailable perto do piso", async () => {
     let reason = "";
     const handle = watchdog.start({
       provider: provider({
+        memAvailableMb: 1300,
         memoryPressure: { available: true, someAvg10: 20, fullAvg10: 10 },
       }),
       minimumMemAvailableMb: 1200,
@@ -75,10 +111,11 @@ describe("BuildResourceWatchdog", () => {
       },
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 30));
     handle.stop();
 
     expect(reason).toContain("PSI memória");
+    expect(reason).toContain("MemAvailable=1300");
   });
 
   it("não cancela com PSI de memória baixo do incidente (1.48/1.33)", async () => {
@@ -117,10 +154,11 @@ describe("BuildResourceWatchdog", () => {
     expect(onCritical).not.toHaveBeenCalled();
   });
 
-  it("cancela com PSI de memória sustentado", async () => {
+  it("cancela com PSI de memória sustentado corroborado pelo host", async () => {
     let reason = "";
     const handle = watchdog.start({
       provider: provider({
+        memAvailableMb: 1300,
         memoryPressure: { available: true, someAvg10: 20, fullAvg10: 10 },
       }),
       minimumMemAvailableMb: 1200,
@@ -130,10 +168,98 @@ describe("BuildResourceWatchdog", () => {
       },
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await waitUntil(() => reason.length > 0);
     handle.stop();
 
     expect(reason).toContain("PSI memória");
+  });
+
+  it("não cancela com PSI global alto confinado ao builder", async () => {
+    const onCritical = jest.fn();
+    const handle = watchdog.start({
+      provider: provider({
+        memAvailableMb: 2800,
+        memoryPressure: { available: true, someAvg10: 22.77, fullAvg10: 13.77 },
+      }),
+      cgroupProvider: async () => cgroup(),
+      minimumMemAvailableMb: 1200,
+      memoryConsecutiveBreaches: 3,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
+    expect(handle.telemetry().builder.peakMemoryMb).toBe(950);
+  });
+
+  it("cancela por PSI global crítico persistente mesmo sem cgroup", async () => {
+    let reason = "";
+    const handle = watchdog.start({
+      provider: provider({
+        memAvailableMb: 2800,
+        memoryPressure: { available: true, someAvg10: 25, fullAvg10: 15 },
+      }),
+      minimumMemAvailableMb: 1200,
+      memoryCriticalBreaches: 3,
+      intervalMs: 5,
+      onCritical: (value) => {
+        reason = value;
+      },
+    });
+
+    await waitUntil(() => reason.includes("crítico persistente"));
+    handle.stop();
+
+    expect(reason).toContain("PSI memória full crítico persistente");
+  });
+
+  it("cancela por PSI global quando MemAvailable está caindo", async () => {
+    let reason = "";
+    const handle = watchdog.start({
+      provider: {
+        ...memSequence([2800, 2700, 2550, 2500, 2500]),
+        async getMemoryPressure() {
+          return { available: true, someAvg10: 20, fullAvg10: 10 };
+        },
+      },
+      minimumMemAvailableMb: 1200,
+      memoryConsecutiveBreaches: 3,
+      intervalMs: 5,
+      onCritical: (value) => {
+        reason = value;
+      },
+    });
+
+    await waitUntil(() => reason.length > 0);
+    handle.stop();
+
+    expect(reason).toContain("PSI memória");
+  });
+
+  it("cancela quando o builder sofre OOM", async () => {
+    let reason = "";
+    const handle = watchdog.start({
+      provider: provider({ memAvailableMb: 2800 }),
+      cgroupProvider: async () =>
+        cgroup({
+          memoryEvents: { low: 0, high: 0, max: 3, oom: 2, oomKill: 1, oomGroupKill: 1 },
+        }),
+      minimumMemAvailableMb: 1200,
+      consecutiveBreaches: 1,
+      intervalMs: 5,
+      onCritical: (value) => {
+        reason = value;
+      },
+    });
+
+    await waitUntil(() => reason.length > 0);
+    handle.stop();
+
+    expect(reason).toContain("OOM no builder");
+    expect(handle.telemetry().builder.oomKillEvents).toBeGreaterThan(0);
   });
 
   it("dispara com atividade de swap acima do limite, sem depender de load", async () => {
