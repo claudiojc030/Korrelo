@@ -34,6 +34,8 @@ export interface BuildTelemetrySummary {
     available: boolean;
     containerId: string | null;
     peakMemoryMb: number | null;
+    /** Pico histórico do cgroup (memory.peak); pode incluir builds anteriores. */
+    cgroupPeakMemoryMb: number | null;
     maxMemoryMb: number | null;
     oomEvents: number;
     oomKillEvents: number;
@@ -75,9 +77,11 @@ export class BuildTelemetryRecorder {
   private builderAvailable = false;
   private builderContainerId: string | null = null;
   private builderPeakMemoryMb: number | null = null;
+  private builderCgroupPeakMb: number | null = null;
   private builderMaxMemoryMb: number | null = null;
   private builderOomEvents = 0;
   private builderOomKillEvents = 0;
+  private builderEventBaseline: { oom: number; oomKill: number } | null = null;
   private builderMaxPsiSome: number | null = null;
   private builderMaxPsiFull: number | null = null;
   private builderMaxThrottledUsec: number | null = null;
@@ -107,16 +111,26 @@ export class BuildTelemetryRecorder {
 
     this.builderAvailable = true;
     this.builderContainerId = cgroup.containerId ?? this.builderContainerId;
-    this.builderPeakMemoryMb = maxNullable(
-      this.builderPeakMemoryMb,
-      cgroup.memoryPeakMb ?? cgroup.memoryCurrentMb,
-    );
+    this.builderPeakMemoryMb = maxNullable(this.builderPeakMemoryMb, cgroup.memoryCurrentMb);
+    this.builderCgroupPeakMb = maxNullable(this.builderCgroupPeakMb, cgroup.memoryPeakMb);
     this.builderMaxMemoryMb = cgroup.memoryMaxMb ?? this.builderMaxMemoryMb;
-    this.builderOomEvents = Math.max(this.builderOomEvents, cgroup.memoryEvents?.oom ?? 0);
-    this.builderOomKillEvents = Math.max(
-      this.builderOomKillEvents,
-      cgroup.memoryEvents?.oomKill ?? 0,
-    );
+    if (!this.builderEventBaseline && cgroup.memoryEvents) {
+      this.builderEventBaseline = {
+        oom: cgroup.memoryEvents.oom,
+        oomKill: cgroup.memoryEvents.oomKill,
+      };
+    }
+    const baseline = this.builderEventBaseline;
+    if (baseline && cgroup.memoryEvents) {
+      this.builderOomEvents = Math.max(
+        this.builderOomEvents,
+        Math.max(0, cgroup.memoryEvents.oom - baseline.oom),
+      );
+      this.builderOomKillEvents = Math.max(
+        this.builderOomKillEvents,
+        Math.max(0, cgroup.memoryEvents.oomKill - baseline.oomKill),
+      );
+    }
     this.builderMaxPsiSome = maxNullable(this.builderMaxPsiSome, cgroup.memoryPressure.someAvg10);
     this.builderMaxPsiFull = maxNullable(this.builderMaxPsiFull, cgroup.memoryPressure.fullAvg10);
     this.builderMaxThrottledUsec = maxNullable(
@@ -156,6 +170,7 @@ export class BuildTelemetryRecorder {
         available: this.builderAvailable,
         containerId: this.builderContainerId,
         peakMemoryMb: this.builderPeakMemoryMb,
+        cgroupPeakMemoryMb: this.builderCgroupPeakMb,
         maxMemoryMb: this.builderMaxMemoryMb,
         oomEvents: this.builderOomEvents,
         oomKillEvents: this.builderOomKillEvents,

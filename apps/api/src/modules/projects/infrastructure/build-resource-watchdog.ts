@@ -130,6 +130,7 @@ export class BuildResourceWatchdog {
     let globalMemoryBreaches = 0;
     let memoryWindowStartMb: number | null = null;
     let cpuBreaches = 0;
+    let builderEventBaseline: { oom: number; oomKill: number } | null = null;
     let inFlight = false;
     let timer: NodeJS.Timeout | undefined;
 
@@ -163,10 +164,19 @@ export class BuildResourceWatchdog {
         }
 
         const events = cgroup?.memoryEvents ?? null;
-        const builderOom = (events?.oomKill ?? 0) > 0 || (events?.oom ?? 0) > 0;
+        if (events && !builderEventBaseline) {
+          builderEventBaseline = { oom: events.oom, oomKill: events.oomKill };
+        }
+        const oomDelta = events && builderEventBaseline
+          ? Math.max(0, events.oom - builderEventBaseline.oom)
+          : 0;
+        const oomKillDelta = events && builderEventBaseline
+          ? Math.max(0, events.oomKill - builderEventBaseline.oomKill)
+          : 0;
+        const builderOom = oomKillDelta > 0 || oomDelta > 0;
         if (builderOom) {
           reasons.push(
-            `OOM no builder (oom=${events?.oom ?? 0}, oom_kill=${events?.oomKill ?? 0})`,
+            `OOM no builder (oom=${oomDelta}, oom_kill=${oomKillDelta})`,
           );
         }
 
@@ -196,12 +206,12 @@ export class BuildResourceWatchdog {
         // PSI de memória global: distingue pressão do host de reclaim do
         // builder. Sem nenhuma evidência do cgroup, mantém a política antiga
         // (só que com janela crítica mais longa).
-        const builderPeakMb = cgroup?.memoryPeakMb ?? cgroup?.memoryCurrentMb ?? null;
+        const builderCurrentMb = cgroup?.memoryCurrentMb ?? null;
         const builderNearLimit =
           cgroup?.memoryMaxMb !== null &&
           cgroup?.memoryMaxMb !== undefined &&
-          builderPeakMb !== null &&
-          builderPeakMb >= cgroup.memoryMaxMb * builderPressureRatio;
+          builderCurrentMb !== null &&
+          builderCurrentMb >= cgroup.memoryMaxMb * builderPressureRatio;
         const builderPsiHigh = Boolean(
           cgroup?.memoryPressure.available &&
             ((cgroup.memoryPressure.someAvg10 ?? 0) > memorySomeMax ||
@@ -247,7 +257,7 @@ export class BuildResourceWatchdog {
                 log(
                   `[build] watchdog: PSI memória global alto (some=${some} full=${full}), ` +
                     `mas pressão confinada ao builder ` +
-                    `(peak=${builderPeakMb ?? "?"} MB / max=${cgroup?.memoryMaxMb ?? "?"} MB); ` +
+                    `(current=${builderCurrentMb ?? "?"} MB / max=${cgroup?.memoryMaxMb ?? "?"} MB); ` +
                     `host MemAvailable=${resources.memAvailableMb ?? "?"} MB, swap=${swapPages ?? "?"} páginas`,
                 );
               }

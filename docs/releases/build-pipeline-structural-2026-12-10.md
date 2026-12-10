@@ -38,10 +38,26 @@ Host do laboratório: 1 vCPU, 3919 MB RAM, sem swap.
   (~13 s throttled).
 - Exportação da imagem: ~29 s adicionais.
 
+Segunda execução, sem cache de camadas, com amostragem do PSI do builder:
+
+- `memory.current` máximo: **1.074.040.832 bytes (~1024,2 MiB)**.
+- `memory.peak` do cgroup: **1.074.401.280 bytes (~1024,5 MiB)**.
+- `memory.events.max`: **22.398**.
+- `memory.events.oom_kill`: **0**.
+- PSI do builder: `some` máximo **2,48%**, `full` máximo **2,46%**.
+- PSI do host: `some` máximo **3,26%**, `full` máximo **2,66%**.
+- `MemAvailable` mínimo: **2.863.396 KB (~2,73 GiB)**.
+- CPU: `nr_throttled=845`, `throttled_usec=34.053.660` (~34 s throttled).
+
 Leitura: o build representativo **cou** em 1 GB, mas no limite: houve reclaim
 intenso e throttling de CPU. O host permaneceu com folga e PSI baixo. Isso não
 prova que o Dockerfile real do Mesatta cabe; o build do Mesatta precisa da
 mesma medição.
+
+A telemetria separa o pico amostrado do build (`memory.current`) do pico
+histórico do cgroup (`memory.peak`). `memory.peak` não é zerado entre builds no
+mesmo builder; por isso o watchdog usa `memory.current` e a telemetria registra
+os dois valores.
 
 ### OOM dentro do builder
 

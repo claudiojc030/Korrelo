@@ -52,7 +52,8 @@ describe("BuildTelemetryRecorder", () => {
         swapActivity: { available: true, swapInDelta: 100, swapOutDelta: 200 },
       }),
       cgroup: cgroup({
-        memoryPeakMb: 1000,
+        memoryCurrentMb: 1000,
+        memoryPeakMb: 1100,
         memoryPressure: { available: true, someAvg10: 30, fullAvg10: 12 },
         memoryEvents: { low: 0, high: 5, max: 2, oom: 1, oomKill: 1, oomGroupKill: 1 },
         cpuStat: { usageUsec: 2_000, nrPeriods: 20, nrThrottled: 8, throttledUsec: 2_000 },
@@ -71,6 +72,7 @@ describe("BuildTelemetryRecorder", () => {
     expect(summary.host.maxCpuPsiFull).toBe(9);
     expect(summary.host.maxSwapActivityPages).toBe(300);
     expect(summary.builder.peakMemoryMb).toBe(1000);
+    expect(summary.builder.cgroupPeakMemoryMb).toBe(1100);
     expect(summary.builder.maxMemoryMb).toBe(1024);
     expect(summary.builder.oomKillEvents).toBe(1);
     expect(summary.builder.maxThrottledUsec).toBe(2_000);

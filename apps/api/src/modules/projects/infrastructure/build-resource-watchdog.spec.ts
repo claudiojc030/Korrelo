@@ -192,7 +192,8 @@ describe("BuildResourceWatchdog", () => {
     handle.stop();
 
     expect(onCritical).not.toHaveBeenCalled();
-    expect(handle.telemetry().builder.peakMemoryMb).toBe(950);
+    expect(handle.telemetry().builder.peakMemoryMb).toBe(700);
+    expect(handle.telemetry().builder.cgroupPeakMemoryMb).toBe(950);
   });
 
   it("cancela por PSI global crítico persistente mesmo sem cgroup", async () => {
@@ -239,14 +240,40 @@ describe("BuildResourceWatchdog", () => {
     expect(reason).toContain("PSI memória");
   });
 
-  it("cancela quando o builder sofre OOM", async () => {
-    let reason = "";
+  it("não cancela por OOM histórico de um build anterior", async () => {
+    const onCritical = jest.fn();
     const handle = watchdog.start({
       provider: provider({ memAvailableMb: 2800 }),
       cgroupProvider: async () =>
         cgroup({
-          memoryEvents: { low: 0, high: 0, max: 3, oom: 2, oomKill: 1, oomGroupKill: 1 },
+          memoryEvents: { low: 0, high: 0, max: 50, oom: 9, oomKill: 9, oomGroupKill: 9 },
         }),
+      minimumMemAvailableMb: 1200,
+      consecutiveBreaches: 1,
+      intervalMs: 5,
+      onCritical,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    handle.stop();
+
+    expect(onCritical).not.toHaveBeenCalled();
+    expect(handle.telemetry().builder.oomKillEvents).toBe(0);
+  });
+
+  it("cancela quando o builder sofre OOM", async () => {
+    let reason = "";
+    let calls = 0;
+    const handle = watchdog.start({
+      provider: provider({ memAvailableMb: 2800 }),
+      cgroupProvider: async () => {
+        calls += 1;
+        return calls === 1
+          ? cgroup({ memoryEvents: { low: 0, high: 0, max: 0, oom: 0, oomKill: 0, oomGroupKill: 0 } })
+          : cgroup({
+              memoryEvents: { low: 0, high: 0, max: 3, oom: 2, oomKill: 1, oomGroupKill: 1 },
+            });
+      },
       minimumMemAvailableMb: 1200,
       consecutiveBreaches: 1,
       intervalMs: 5,
