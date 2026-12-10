@@ -105,8 +105,11 @@ describe("IsolatedBuildKitBuilder", () => {
     const create = fake.calls.find((args) => args[0] === "buildx" && args[1] === "create");
     expect(create).toBeDefined();
     expect(create).toEqual(
-      expect.arrayContaining(["--driver", "docker-container", "--config", expect.any(String)]),
+      expect.arrayContaining(["--driver", "docker-container", "--buildkitd-config", expect.any(String)]),
     );
+    expect(create).not.toContain("--config");
+    const configIndex = create!.indexOf("--buildkitd-config");
+    expect(create![configIndex + 1]).toContain(".buildkitd.toml");
     const opts = create![create!.indexOf("--driver-opt") + 1];
     expect(opts).toContain(`memory=${MEMORY_MB}m`);
     expect(opts).toContain(`memory-swap=${MEMORY_MB}m`);

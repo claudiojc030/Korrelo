@@ -120,7 +120,7 @@ export function buildxCreateArgs(config: IsolatedBuildConfig): string[] {
     config.name,
     "--driver",
     "docker-container",
-    "--config",
+    "--buildkitd-config",
     config.configPath,
     "--driver-opt",
     driverOpts.join(","),
