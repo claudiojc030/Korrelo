@@ -367,6 +367,20 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
 
     const open = await this.jobRepository.findOpenByProject(params.projectId);
     if (open) {
+      // Build Only é um modo NÃO promocional e não pode herdar um job
+      // comercial, nem um job comercial pode herdar um Build Only.
+      if (params.trigger === "build" && open.trigger !== "build") {
+        throw new ConflictException(
+          `Já existe um deploy ${open.trigger} (${open.status}) para este projeto. ` +
+            "Aguarde terminar ou cancele antes de pedir o Build Only.",
+        );
+      }
+      if (params.trigger !== "build" && open.trigger === "build") {
+        throw new ConflictException(
+          `Já existe um Build Only (${open.status}) para este projeto. ` +
+            "Aguarde terminar ou cancele antes de pedir um deploy comercial.",
+        );
+      }
       // Staging-only NUNCA pode "herdar" um job aberto de outro gatilho: ele
       // promoveria a produção ao terminar. Recusa explícita em vez de mentir.
       if (params.trigger === "staging" && open.trigger !== "staging") {
@@ -423,12 +437,17 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
         // Staging-only aprovado NÃO é "já implantado": um deploy real do mesmo
         // commit precisa rodar. Sem isso, o job único (projeto+commit) ficaria
         // succeeded como staging e o deploy promocional nunca aconteceria.
+        // Build Only segue a mesma regra: valida a imagem, mas não substitui
+        // um deploy comercial do mesmo commit.
         const stagingRequest = params.trigger === "staging";
+        const buildRequest = params.trigger === "build";
         const stagingNeedsJob = stagingRequest && existing.trigger !== "staging";
-        const stagingOnlyValidated = existing.status === "succeeded" && existing.trigger === "staging";
-        const needsRealDeploy = stagingOnlyValidated && !stagingRequest;
+        const nonPromotingValidated =
+          existing.status === "succeeded" &&
+          (existing.trigger === "staging" || existing.trigger === "build");
+        const needsRealDeploy = nonPromotingValidated && !stagingRequest && !buildRequest;
         if (existing.status === "succeeded" && !params.force && !needsRealDeploy && !stagingNeedsJob) {
-          // Já implantado (ou o mesmo staging-only já foi validado).
+          // Já implantado, ou o mesmo Build Only/staging-only já foi validado.
           return { job: existing, created: false };
         }
         // Retry controlado: o mesmo commit volta pra fila.

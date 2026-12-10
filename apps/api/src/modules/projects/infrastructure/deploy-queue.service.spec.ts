@@ -73,7 +73,8 @@ class InMemoryDeployJobRepository implements DeployJobRepository {
           job.projectId === projectId &&
           job.status === "succeeded" &&
           job.commitSha &&
-          job.trigger !== "staging",
+          job.trigger !== "staging" &&
+          job.trigger !== "build",
       )
       .pop();
     return succeeded?.commitSha ?? null;
@@ -776,6 +777,63 @@ describe("DeployQueueService (fila global)", () => {
     });
     expect(staging.created).toBe(true);
     expect(staging.job.trigger).toBe("staging");
+  });
+
+  it("build-only aprovado não bloqueia o deploy real do mesmo commit", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    (queue as unknown as { kick: () => void }).kick = () => undefined;
+
+    const build = DeployJob.create({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "build",
+    }).withStatus("succeeded");
+    await repo.save(build);
+
+    const repeated = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "build",
+    });
+    expect(repeated.created).toBe(false);
+    expect(repeated.job.trigger).toBe("build");
+
+    const deploy = await queue.enqueue({
+      projectId: "proj-a",
+      commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+      branch: "main",
+      trigger: "manual",
+    });
+    expect(deploy.created).toBe(true);
+    expect(deploy.job.trigger).toBe("manual");
+  });
+
+  it("build-only RECUSA job aberto de outro gatilho", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    (queue as unknown as { kick: () => void }).kick = () => undefined;
+
+    const open = DeployJob.create({
+      projectId: "proj-a",
+      commitSha: null,
+      branch: "main",
+      trigger: "manual",
+    });
+    await repo.save(open);
+
+    await expect(
+      queue.enqueue({
+        projectId: "proj-a",
+        commitSha: "b7a7422248ebab6f746da9e605cec7d1c96003c1",
+        branch: "main",
+        trigger: "build",
+      }),
+    ).rejects.toThrow(/Build Only/);
+
+    expect((await repo.findById(open.id))?.trigger).toBe("manual");
   });
 
   it("retry manual preserva o gatilho original e o SHA fixado", async () => {

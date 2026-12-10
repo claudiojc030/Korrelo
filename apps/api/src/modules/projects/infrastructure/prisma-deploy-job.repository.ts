@@ -99,8 +99,9 @@ export class PrismaDeployJobRepository implements DeployJobRepository {
         status: "succeeded",
         commitSha: { not: null },
         // staging-only valida um commit mas NÃO o promove: não serve como
-        // referência do código que está em produção.
-        trigger: { not: "staging" },
+        // referência do código que está em produção. Build Only, pelo mesmo
+        // motivo, também não conta como deploy implantado.
+        trigger: { notIn: ["staging", "build"] },
       },
       orderBy: { createdAt: "desc" },
       select: { commitSha: true },

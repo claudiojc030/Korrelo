@@ -1,14 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Webhook, MousePointerClick } from "lucide-react";
+import { Webhook, MousePointerClick, Hammer } from "lucide-react";
 import { apiFetch } from "../../../../lib/api-client";
 import { useTranslation } from "../../../../lib/i18n/locale-provider";
 
 interface DeployRecord {
   id: string;
   status: "running" | "success" | "failed";
-  triggeredBy: "manual" | "webhook";
+  triggeredBy: "manual" | "webhook" | "staging" | "build";
   errorMessage: string | null;
   log: string;
   commitHash: string | null;
@@ -87,6 +87,8 @@ export function DeployHistory({ projectId, initialRecords }: { projectId: string
               <div className="flex items-center gap-2.5">
                 {record.triggeredBy === "webhook" ? (
                   <Webhook size={13} strokeWidth={1.75} className="flex-none text-muted-foreground" />
+                ) : record.triggeredBy === "build" ? (
+                  <Hammer size={13} strokeWidth={1.75} className="flex-none text-muted-foreground" />
                 ) : (
                   <MousePointerClick size={13} strokeWidth={1.75} className="flex-none text-muted-foreground" />
                 )}
@@ -94,7 +96,13 @@ export function DeployHistory({ projectId, initialRecords }: { projectId: string
                   <p className="text-[13px] text-foreground">
                     {new Date(record.startedAt).toLocaleString("pt-BR")}
                     <span className="ml-2 text-[11.5px] text-muted-foreground">
-                      {record.triggeredBy === "webhook" ? t.projectDetail.triggeredByWebhook : t.projectDetail.triggeredByManual}
+                      {record.triggeredBy === "webhook"
+                        ? t.projectDetail.triggeredByWebhook
+                        : record.triggeredBy === "build"
+                          ? "Build Only"
+                          : record.triggeredBy === "staging"
+                            ? "Staging"
+                            : t.projectDetail.triggeredByManual}
                     </span>
                   </p>
                   {record.commitHash && (

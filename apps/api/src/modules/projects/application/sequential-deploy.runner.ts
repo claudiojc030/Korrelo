@@ -61,6 +61,8 @@ export interface SequentialPrepareInput {
   productionImage?: string | null;
   /** Permite desligar o reuso explicitamente (default: ligado). */
   imageReuseEnabled?: boolean;
+  /** Build Only: para após construir e verificar a imagem; nunca sobe staging. */
+  buildOnly?: boolean;
   /** Pico/limite da fase de build (default do preflight quando omitido). */
   buildRequirementMb: number;
   /** Limite do container de staging (vira o requisito da fase). */
@@ -74,6 +76,8 @@ export interface SequentialPrepareResult {
   stagingLog: string;
   buildDurationMs: number;
   stagingWaitSec: number;
+  /** true somente quando o container de staging foi realmente criado. */
+  stagingStarted: boolean;
   /** Resumo do host + cgroup do build, persistido no log do deploy. */
   buildTelemetry?: BuildTelemetrySummary;
 }
@@ -142,6 +146,21 @@ export class SequentialDeployRunner {
     let buildDurationMs = 0;
     let builtImageId: string | null = null;
     let buildTelemetry: BuildTelemetrySummary | undefined;
+
+    if (!reused && input.buildOnly) {
+      // Build Only NUNCA sobrescreve uma tag existente sem identidade
+      // comprovada. O deploy comercial mantém a política atual; o modo de
+      // homologação é mais restritivo.
+      const existingImageId = await this.orchestrator.imageId(reference);
+      if (existingImageId) {
+        throw new SequentialDeployError(
+          "build",
+          `A tag ${reference} já existe, mas a identidade (labels/commit/fingerprint) não foi comprovada. ` +
+            "Build Only não sobrescreve tags existentes.",
+          false,
+        );
+      }
+    }
 
     if (reused) {
       builtImageId = await this.orchestrator.imageId(reference);
@@ -262,6 +281,27 @@ export class SequentialDeployRunner {
       }
     }
 
+    if (input.buildOnly) {
+      if (!builtImageId) {
+        throw new SequentialDeployError(
+          "image-missing",
+          "Build Only não conseguiu verificar a imagem; nada foi promovido.",
+          Boolean(buildLog),
+        );
+      }
+      return {
+        imageId: builtImageId,
+        buildLog:
+          `${buildLog}\n[build] Build Only concluído: imagem verificada; ` +
+          "staging e promoção não foram executados.",
+        stagingLog: "",
+        buildDurationMs,
+        stagingWaitSec: 0,
+        stagingStarted: false,
+        buildTelemetry,
+      };
+    }
+
     // FASE 2 — staging. O build terminou; a reserva dele não é mais somada.
     const stagingWait = await this.preflight.waitForSafeHost({
       phase: "staging",
@@ -317,6 +357,7 @@ export class SequentialDeployRunner {
       stagingLog,
       buildDurationMs,
       stagingWaitSec: stagingWait.waitedSec,
+      stagingStarted: true,
       buildTelemetry,
     };
   }

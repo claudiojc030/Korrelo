@@ -122,7 +122,9 @@ export function DeployJobsPanel({ projectId }: { projectId: string }) {
               ? t.projectDetail.deployJobTriggerWebhook
               : job.trigger === "staging"
                 ? t.projectDetail.deployJobTriggerStaging
-                : t.projectDetail.deployJobTriggerManual;
+                : job.trigger === "build"
+                  ? "Build Only"
+                  : t.projectDetail.deployJobTriggerManual;
           return (
             <li key={job.id} className="px-4 py-3">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">

@@ -1,5 +1,5 @@
 export type DeployStatus = "running" | "success" | "failed";
-export type DeployTrigger = "manual" | "webhook" | "staging";
+export type DeployTrigger = "manual" | "webhook" | "staging" | "build";
 
 export class DeployRecord {
   constructor(

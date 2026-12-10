@@ -95,6 +95,60 @@ function input() {
 }
 
 describe("SequentialDeployRunner", () => {
+  it("build-only compila, verifica a imagem e NÃO sobe staging", async () => {
+    const { runner, orchestrator, preflight } = harness({ imageIds: [null, IMAGE_ID] });
+
+    const result = await runner.prepare({ ...input(), buildOnly: true });
+
+    expect(orchestrator.buildCandidate).toHaveBeenCalledTimes(1);
+    expect(orchestrator.startStaging).not.toHaveBeenCalled();
+    expect(preflight.waitForSafeHost).toHaveBeenCalledTimes(1);
+    expect(result.imageId).toBe(IMAGE_ID);
+    expect(result.stagingStarted).toBe(false);
+    expect(result.stagingLog).toBe("");
+    expect(result.buildLog).toContain("Build Only");
+    expect(result.buildTelemetry?.outcome).toBe("completed");
+  });
+
+  it("build-only recusa tag existente sem identidade comprovada", async () => {
+    const { runner, orchestrator } = harness({ imageIds: [IMAGE_ID] });
+
+    await expect(runner.prepare({ ...input(), buildOnly: true })).rejects.toThrow(
+      /não sobrescreve tags existentes/i,
+    );
+    expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
+    expect(orchestrator.startStaging).not.toHaveBeenCalled();
+  });
+
+  it("build-only reutiliza imagem comprovada sem rebuild e sem staging", async () => {
+    const fingerprint = "f".repeat(64);
+    const base = config();
+    const { runner, orchestrator } = harness({
+      imageIds: [IMAGE_ID],
+      metadata: {
+        imageId: IMAGE_ID,
+        labels: {
+          "korrelo.projectId": base.projectId as string,
+          "korrelo.commitSha": base.commitSha as string,
+          "korrelo.buildFingerprint": fingerprint,
+        },
+        architecture: "amd64",
+        os: "linux",
+      },
+    });
+
+    const result = await runner.prepare({
+      ...input(),
+      config: { ...base, buildFingerprint: fingerprint },
+      buildOnly: true,
+    });
+
+    expect(orchestrator.buildCandidate).not.toHaveBeenCalled();
+    expect(orchestrator.startStaging).not.toHaveBeenCalled();
+    expect(result.stagingStarted).toBe(false);
+    expect(result.buildLog).toContain("Build Only");
+  });
+
   it("builda uma vez, reavalia e sobe o staging sem novo build", async () => {
     const { runner, orchestrator, preflight, calls } = harness();
 

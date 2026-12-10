@@ -129,4 +129,37 @@ describe("POST /projects/:id/deploy — resposta 202", () => {
       expect.objectContaining({ commitSha: FULL_SHA, trigger: "staging" }),
     );
   });
+
+  it("build-only sem commit também fixa o SHA antes da fila", async () => {
+    process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+    try {
+      const { context, enqueue, resolve } = makeContext({
+        job: { id: "job-build", status: "queued" },
+        created: true,
+        deferred: false,
+      });
+
+      const body = await ProjectsController.prototype.buildOnly.call(context as never, "proj-1");
+
+      expect(resolve).toHaveBeenCalledWith("proj-1");
+      expect(enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ commitSha: FULL_SHA, trigger: "build" }),
+      );
+      expect(body).toMatchObject({ buildOnly: true, jobId: "job-build" });
+    } finally {
+      delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    }
+  });
+
+  it("build-only recusa projeto fora da allowlist sem enfileirar", async () => {
+    const { context, enqueue } = makeContext({
+      job: { id: "job-build", status: "queued" },
+      created: true,
+    });
+
+    await expect(
+      ProjectsController.prototype.buildOnly.call(context as never, "proj-1"),
+    ).rejects.toThrow(/Build Only exige o pipeline sequencial/);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
 });

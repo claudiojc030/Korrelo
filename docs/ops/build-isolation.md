@@ -119,6 +119,11 @@ Variáveis:
 - `KORRELO_BUILD_AUX_MEMORY_MB`
 - `KORRELO_BUILD_HEAP_RATIO`
 
+## Build Only
+
+O modo `POST /projects/:id/build` compila e verifica a imagem sem staging e sem
+promoção. Detalhes em `docs/ops/build-only.md`.
+
 ## Auto-deploy
 
 - Por projeto: `autoDeployEnabled=false`.

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query, Res, BadRequestException, ServiceUnavailableException } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query, Res, BadRequestException, ConflictException, ServiceUnavailableException } from "@nestjs/common";
 import type { Response } from "express";
 import { ListProjectsUseCase } from "../application/list-projects.use-case";
 import { GetProjectUseCase } from "../application/get-project.use-case";
@@ -51,6 +51,7 @@ import { UpdateProjectSettingsDto } from "./update-project-settings.dto";
 import { AttachDomainDto } from "./attach-domain.dto";
 import { DeployQueueService } from "../infrastructure/deploy-queue.service";
 import { ReconcileProjectStateUseCase } from "../application/reconcile-project-state.use-case";
+import { isSequentialBuildEnabledForProject } from "../application/sequential-deploy.enablement";
 
 /**
  * Commit opcional na solicitação: se informado, precisa ser SHA completo e
@@ -402,6 +403,36 @@ export class ProjectsController {
       trigger: "staging",
     });
     return { ok: true, jobId: job.id, status: job.status, stagingOnly: true, created };
+  }
+
+  /**
+   * BUILD ONLY: compila e verifica a imagem, sem criar staging, sem promover
+   * e sem alterar o estado operacional do projeto. Protegido pelo
+   * JwtAuthGuard global (a instalação tem um único usuário administrador).
+   *
+   * Exige o pipeline sequencial: não existe fallback legado para este modo.
+   */
+  @Post(":id/build")
+  @HttpCode(202)
+  async buildOnly(@Param("id") id: string, @Body() body?: { commit?: string }) {
+    const project = await this.getProject.execute(id);
+    if (!isSequentialBuildEnabledForProject(project.id)) {
+      throw new ConflictException(
+        "Build Only exige o pipeline sequencial habilitado para este projeto " +
+          "(KORRELO_SEQUENTIAL_PROJECTS ou KORRELO_SEQUENTIAL_BUILD).",
+      );
+    }
+    const requestedCommit = parseRequestedCommit(body?.commit);
+    const commitSha = requestedCommit
+      ? requestedCommit
+      : requireResolvedCommit((await this.resolveDeployCommit.execute(project.id)).commitSha);
+    const { job, created, deferred } = await this.deployQueue.enqueue({
+      projectId: project.id,
+      commitSha,
+      branch: project.deployBranch,
+      trigger: "build",
+    });
+    return { ok: true, jobId: job.id, status: job.status, buildOnly: true, created, deferred };
   }
 
   @Delete(":id")

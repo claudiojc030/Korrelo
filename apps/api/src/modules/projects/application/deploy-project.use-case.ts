@@ -232,6 +232,8 @@ export class DeployProjectUseCase {
     // remove — SEM promover. O fluxo padrão (manual/webhook) continua
     // promovendo automaticamente quando o staging passa.
     const stagingOnly = job.trigger === "staging";
+    const buildOnly = job.trigger === "build";
+    const nonPromoting = stagingOnly || buildOnly;
 
     let project = await this.repository.findById(job.projectId);
     if (!project) {
@@ -256,7 +258,7 @@ export class DeployProjectUseCase {
     }
 
     const stack = JSON.parse(project.detectedStack) as DetectedStack;
-    if (!stagingOnly) {
+    if (!nonPromoting) {
       // O Docker é a fonte da verdade do que está em produção. Antes de
       // decidir reuso/rollback, reconcilia uma referência antiga do banco com
       // a imagem REAL do container - somente com identidade comprovada.
@@ -406,7 +408,7 @@ export class DeployProjectUseCase {
         },
         { isolationRequired: isStagingIsolationRequired() },
       );
-      if (stagingIsolation.isolationRequired && !stagingIsolation.isolated) {
+      if (!buildOnly && stagingIsolation.isolationRequired && !stagingIsolation.isolated) {
         throw new DeployFailure(
           `Staging isolado é exigido, mas ${stagingIsolation.sharedResources.join(", ")} ` +
             "são compartilhados com a produção. O deploy foi bloqueado antes de qualquer build; " +
@@ -509,7 +511,7 @@ export class DeployProjectUseCase {
         `KORRELO_IMAGE_TAG=${imageTag}\n`,
         { encoding: "utf-8", mode: 0o600 },
       );
-      if (!stagingOnly) {
+      if (!nonPromoting) {
         // Compose estável de versões antigas pode ter `:-commit-<sha>` embutido
         // (formato legado). Saneia SÓ esse default inseguro: a configuração
         // em si não muda e nenhum container é tocado.
@@ -526,7 +528,7 @@ export class DeployProjectUseCase {
       // modo isolated. Sem configuração o retorno é `legacy` e nada muda.
       // Falha do modo isolado NUNCA cai para o staging legado.
       // ------------------------------------------------------------------
-      if (!stagingOnly && this.isolatedStaging && candidateImage) {
+      if (!nonPromoting && this.isolatedStaging && candidateImage) {
         const isolatedPortCandidates = Array.from({ length: 10 }, (_, index) => stagingHostPort + index);
         const isolated = await this.isolatedStaging.prepare({
           projectId: project.id,
@@ -574,11 +576,11 @@ export class DeployProjectUseCase {
       // deploy por causa dela é desperdício. A produção em execução NUNCA é
       // parada, reduzida ou reiniciada para liberar recurso.
       // ------------------------------------------------------------------
-      if (!isolatedStagingHandled && (stagingOnly || !project.skipStagingTest)) {
+      if (!isolatedStagingHandled && (stagingOnly || buildOnly || !project.skipStagingTest)) {
         await this.setStage(job, "staging-start", context);
         const sequentialEligible =
           isSequentialBuildEnabledForProject(project.id) &&
-          stagingIsolation.sequentialAllowed &&
+          (buildOnly || stagingIsolation.sequentialAllowed) &&
           this.sequentialRunner !== null &&
           Boolean(job.commitSha) &&
           Boolean(deployConfig.commitSha) &&
@@ -608,12 +610,13 @@ export class DeployProjectUseCase {
             productionImage: project.currentImage,
             buildRequirementMb: readBuildMemoryRequirementMb(),
             stagingRequirementMb: plan.stagingLimitMb,
+            buildOnly,
             log: (message) => this.deployLogger.log("staging-start", context, message),
           });
           sequentialImageId = prepared.imageId;
           // A partir daqui o container de TESTE existe (runner só retorna
-          // depois de subir e reverificar a imagem).
-          stagingCreated = true;
+          // depois de subir e reverificar a imagem), exceto em Build Only.
+          stagingCreated = prepared.stagingStarted;
           await this.deployJobRepository.save(job.withDurations(prepared.buildDurationMs, null));
           this.deployLogger.log("staging-start", context, "build sequencial concluído", {
             buildDurationMs: prepared.buildDurationMs,
@@ -624,9 +627,34 @@ export class DeployProjectUseCase {
               `--- build (sequencial) ---\n${prepared.buildLog}\n--- staging (sem build) ---\n${prepared.stagingLog}`,
             ),
           );
+
+          if (buildOnly) {
+            deployRecord = await this.deployRecordRepository.save(
+              deployRecord
+                .appendLog(
+                  "--- Build Only ---\nImagem compilada e verificada; staging, promoção e healthcheck " +
+                    "de produção NÃO foram executados. currentImage/previousImage, Compose, variáveis " +
+                    "e estado operacional do projeto permanecem inalterados.",
+                )
+                .withResult("success", null),
+            );
+            await this.deployJobRepository.save(job.withStage("complete").withStatus("succeeded"));
+            this.deployLogger.log("complete", context, "Build Only concluído (sem staging/promoção)", {
+              image: candidateImage,
+            });
+            return;
+          }
         } else {
           // SEM FALLBACK SILENCIOSO.
           //
+          // Build Only exige o pipeline sequencial em QUALQUER hipótese.
+          if (buildOnly) {
+            throw new DeployFailure(
+              "Build Only exige o pipeline sequencial. O fallback legado (docker compose build + up) " +
+                "não pode ser usado: ele criaria staging. Nada foi construído nem promovido.",
+              false,
+            );
+          }
           // A fila já cobrou o preflight de BUILD porque este projeto + SHA
           // foram reconhecidos como sequenciais. Se o executor não conseguir
           // rodar o sequencial, continuar no legacy usaria uma reserva de
@@ -736,7 +764,7 @@ export class DeployProjectUseCase {
       // O pipeline sequencial libera o staging ANTES da promoção e reavalia
       // a memória: nesse momento só produção + novo container importam. Sem a
       // reavaliação, a estratégia não é usada.
-      if (!stagingOnly && sequentialImageId && candidateImage) {
+      if (!nonPromoting && sequentialImageId && candidateImage) {
         const verifiedImageId = await this.orchestrator.imageId?.(candidateImage);
         if (!verifiedImageId || verifiedImageId !== sequentialImageId) {
           throw new DeployFailure(
@@ -781,7 +809,7 @@ export class DeployProjectUseCase {
       // teste. Nada é promovido, nenhuma imagem do projeto muda e o
       // container de produção não é reiniciado.
       // ------------------------------------------------------------------
-      if (!stagingOnly) {
+      if (!nonPromoting) {
         // RECUPERAÇÃO PRECISA ESTAR PREPARADA ANTES DE TOCAR NA PRODUÇÃO.
         //
         // O alvo de rollback escolhe, nesta ordem: snapshot vivo, compose
@@ -1029,7 +1057,7 @@ export class DeployProjectUseCase {
 
       // O ambiente só é considerado APLICADO depois de promoção + health +
       // compose estável. Grava apenas o hash, nunca os valores.
-      if (!stagingOnly && this.envApplyState) {
+      if (!nonPromoting && this.envApplyState) {
         try {
           await this.envApplyState.write(project.id, {
             fingerprint: envFiles.fingerprint,
@@ -1091,7 +1119,7 @@ export class DeployProjectUseCase {
       // deploy com rollback bem-sucedido) mantém o runtime como estava -
       // cron, backup e terminal continuam funcionando.
       // staging-only não mexe no estado do projeto: a produção não foi tocada.
-      if (!stagingOnly) {
+      if (!nonPromoting) {
         let current = await this.repository.findById(project.id);
         if (current) {
           if (productionAffected) {
@@ -1142,18 +1170,20 @@ export class DeployProjectUseCase {
     } finally {
       // 1) Cleanup do container de teste PRIMEIRO: assim a candidata de um
       // staging reprovado deixa de estar "em uso" e pode ser auditada/limpa.
-      if (deployConfig && !stagingRemoved && !isolatedStagingHandled) {
+      if (deployConfig && !stagingRemoved && !isolatedStagingHandled && !buildOnly) {
         await this.removeStagingIgnoringErrors(deployConfig, context);
       }
 
       // 2) AUDITORIA/GC (somente leitura em dry-run; apply só se explícito).
-      await this.runImageGcAudit(job, context);
+      if (!buildOnly) {
+        await this.runImageGcAudit(job, context);
+      }
 
       // 3) Política LEGADA de imagens. Quando o GC novo está em apply, ele é
       // a ÚNICA autoridade de remoção e o prune legado não roda. Em dry-run,
       // o legado usa a MESMA retenção (1) do planejador.
       const gcMode = normalizeImageGcMode(process.env.KORRELO_IMAGE_GC_MODE).mode;
-      if (deployConfig?.imageName && gcMode !== "apply") {
+      if (!buildOnly && deployConfig?.imageName && gcMode !== "apply") {
         let protectedImages: string[] = [project.currentImage, project.previousImage, candidateImage].filter(
           (image): image is string => Boolean(image),
         );
@@ -1193,7 +1223,9 @@ export class DeployProjectUseCase {
       }
 
       // 4) Cache de build + imagens dangling.
-      await this.cleanupBuildCache(job, context);
+      if (!buildOnly) {
+        await this.cleanupBuildCache(job, context);
+      }
 
       // 5) Compose/env POR JOB são temporários; o estável e o `.previous` ficam.
       if (deployConfig) {

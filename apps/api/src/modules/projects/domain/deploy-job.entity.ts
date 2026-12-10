@@ -29,7 +29,7 @@ export type DeployJobStage =
   | "cleanup"
   | "complete";
 
-export type DeployJobTrigger = "manual" | "webhook" | "staging";
+export type DeployJobTrigger = "manual" | "webhook" | "staging" | "build";
 
 export class DeployJob {
   constructor(

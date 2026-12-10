@@ -118,8 +118,11 @@ class FakeOrchestrator {
     return "staging sem build";
   }
   async imageId(): Promise<string | null> {
+    if (this.returnNullBeforeBuild && this.buildCalls === 0) return null;
     return SEQUENTIAL_IMAGE_ID;
   }
+  /** Simula tag candidata ausente antes do build (Build Only). */
+  returnNullBeforeBuild = false;
   imageMetadataResult: any = null;
   async imageMetadata(): Promise<any> {
     return this.imageMetadataResult;
@@ -275,7 +278,13 @@ class FakeDeployJobRepository {
   }
   async findLatestSuccessfulCommit(): Promise<string | null> {
     const candidates = [...this.jobs.values()]
-      .filter((job) => job.status === "succeeded" && job.commitSha && job.trigger !== "staging")
+      .filter(
+        (job) =>
+          job.status === "succeeded" &&
+          job.commitSha &&
+          job.trigger !== "staging" &&
+          job.trigger !== "build",
+      )
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     return candidates[0]?.commitSha ?? null;
   }
@@ -458,6 +467,7 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     orchestrator.failPromote = false;
     orchestrator.failRollback = false;
     orchestrator.currentImageExists = true;
+    orchestrator.returnNullBeforeBuild = false;
     orchestrator.candidateImageExists = true;
     orchestrator.checkedImages = [];
     orchestrator.productionStates = [];
@@ -790,6 +800,59 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     deployJobRepository.jobs.set(job.id, job);
     return job;
   }
+
+  function makeBuildJob(): any {
+    const job = DeployJobEntity.create({
+      projectId: "proj-1",
+      commitSha: "aaaaaaabbbbb",
+      branch: "develop",
+      trigger: "build",
+    });
+    deployJobRepository.jobs.set(job.id, job);
+    return job;
+  }
+
+  it("build-only: compila, verifica e NÃO cria staging nem promove", async () => {
+    process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+    orchestrator.returnNullBeforeBuild = true;
+    try {
+      const job = makeBuildJob();
+      const currentImage = projectRepository.project?.currentImage;
+      const previousImage = projectRepository.project?.previousImage;
+
+      await useCase.executeJob(job);
+
+      expect(orchestrator.buildCalls).toBe(1);
+      expect(orchestrator.stagingCalls).toBe(0);
+      expect(orchestrator.startStagingCalls).toBe(0);
+      expect(orchestrator.promoteCalls).toBe(0);
+      expect(orchestrator.removeStagingCalls).toBe(0);
+      expect(orchestrator.rollbackCalls).toHaveLength(0);
+      expect(projectRepository.project?.currentImage).toBe(currentImage);
+      expect(projectRepository.project?.previousImage).toBe(previousImage);
+      expect(deployJobRepository.jobs.get(job.id)?.status).toBe("succeeded");
+      const record = deployRecordRepository.records.at(-1);
+      expect(record?.status).toBe("success");
+      expect(record?.triggeredBy).toBe("build");
+      expect(record?.log).toContain("Build Only");
+      expect(record?.log).toContain("staging, promoção e healthcheck");
+    } finally {
+      delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    }
+  });
+
+  it("build-only recusa tag existente sem identidade comprovada", async () => {
+    process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+    try {
+      const job = makeBuildJob();
+      await expect(useCase.executeJob(job)).rejects.toThrow(/não sobrescreve tags existentes/i);
+      expect(orchestrator.buildCalls).toBe(0);
+      expect(orchestrator.startStagingCalls).toBe(0);
+      expect(orchestrator.promoteCalls).toBe(0);
+    } finally {
+      delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    }
+  });
 
   it("staging-only: valida, remove o container e NÃO promove nem altera imagens", async () => {
     const job = makeStagingJob();
