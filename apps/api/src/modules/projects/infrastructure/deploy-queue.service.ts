@@ -456,6 +456,22 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
     });
     const created = await this.jobRepository.create(job);
     const deferred = this.isDraining();
+    if (buildAdmissionDisabled()) {
+      // Gate de upgrade/canário: o job existe, mas fica PAUSADO até um resume
+      // explícito. Remover a variável no mesmo processo não o executa sozinho.
+      this.pausedJobIds.add(created.id);
+      const paused = await this.jobRepository.save(
+        created.withError(
+          "Pausado: admissão de builds bloqueada (KORRELO_BUILD_ADMISSION_DISABLED). " +
+            "Retome explicitamente após a liberação do canário.",
+          "queued",
+        ),
+      );
+      this.logger.warn(
+        `[deploy] job ${created.id} enfileirado PAUSADO: admissão de builds bloqueada`,
+      );
+      return { job: paused, created: true, deferred: true };
+    }
     this.logger.log(
       `[deploy] job ${created.id} enfileirado (projeto ${created.projectId}, commit ${created.commitSha ?? "?"}, gatilho ${created.trigger})`,
     );

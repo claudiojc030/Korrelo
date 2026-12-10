@@ -61,8 +61,9 @@ Variáveis:
 - Por projeto: `autoDeployEnabled=false`.
 - Kill switch global: `KORRELO_AUTO_DEPLOY_DISABLED=1|true|yes`.
 - Gate de admissão durante upgrade/canário: `KORRELO_BUILD_ADMISSION_DISABLED=1`.
-  Webhooks/manuais podem enfileirar, mas nenhum build começa até remover a
-  variável. Jobs existentes ficam na fila.
+  Webhooks/manuais podem enfileirar, mas o job é criado **pausado**; nenhum
+  build começa até um `resume` explícito. Remover a variável no mesmo processo
+  não executa os jobs antigos.
 
 Jobs `interrupted` continuam exigindo retry manual; o boot não os reexecuta.
 

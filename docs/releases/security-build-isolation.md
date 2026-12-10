@@ -71,6 +71,37 @@ KORRELO_AUTO_DEPLOY_DISABLED=1
 Use `KORRELO_AUTO_DEPLOY_DISABLED=1` até a validação real do ambiente e do
 build sintético.
 
+## Configuração efetiva dos bloqueios no PM2
+
+O `ecosystem.config.js` não define estas variáveis; o PM2 herda o ambiente do
+shell no `start/restart --update-env` e o `pm2 save` grava no dump.
+
+Antes do upgrade, no shell do operador:
+
+```bash
+export KORRELO_BUILD_ADMISSION_DISABLED=1
+export KORRELO_AUTO_DEPLOY_DISABLED=1
+pm2 restart ecosystem.config.js --update-env
+pm2 save
+```
+
+Verificação (somente leitura):
+
+```bash
+pm2 env korrelo-api | grep -E 'KORRELO_BUILD_ADMISSION_DISABLED|KORRELO_AUTO_DEPLOY_DISABLED'
+# ou:
+tr '\0' '\n' < /proc/$(pm2 pid korrelo-api)/environ | grep KORRELO
+```
+
+O self-update detached herda o ambiente do processo da API; ainda assim,
+confirme os dois valores depois do restart. Se o `pm2 save` não for executado,
+um reboot pode perder as variáveis. Alternativa: definir as variáveis no
+`ecosystem.config.js` da instalação, com revisão do operador.
+
+**Importante:** o gate de admissão cria novos jobs como **pausados**. Remover
+`KORRELO_BUILD_ADMISSION_DISABLED` não executa jobs antigos; é necessário
+`resume` explícito de cada job.
+
 ## Plano de canário (VPS comercial)
 
 ### Antes de tocar no Core
@@ -94,6 +125,20 @@ Somente leitura:
 5. Validar `/health`, login, painel e monitoramento.
 6. Repetir `docker inspect` dos containers comerciais e comparar com a linha de
    base. Nenhum container de projeto pode ter sido reiniciado.
+
+### Canário exclusivo sem liberar a fila
+
+1. Subir o Core com `KORRELO_BUILD_ADMISSION_DISABLED=1`; o startup pausa
+   todos os jobs já enfileirados.
+2. Confirmar que jobs comerciais aparecem pausados e **não** estão em
+   `running`.
+3. Remover `KORRELO_BUILD_ADMISSION_DISABLED` e reiniciar somente o Core. Com o
+   gate removido, jobs pré-existentes continuam pausados pelo startup.
+4. Criar/enfileirar **somente** o projeto sintético de canário.
+5. O worker executa apenas o job novo; jobs comerciais antigos seguem pausados.
+6. Para liberar um job comercial, usar `resume` explícito, um por vez.
+
+Nunca remova o gate com jobs comerciais não pausados em execução.
 
 ### Primeiro build controlado
 
@@ -119,14 +164,21 @@ Somente após autorização separada:
 
 ## Rollback do Core
 
+Esta release P0 **não adiciona migrations**. O rollback de código para o SHA
+anterior pode manter o SQLite atual; restaurar backup antigo só é necessário se
+houver corrupção/incompatibilidade comprovada, nunca por padrão.
+
 1. Manter `KORRELO_BUILD_ADMISSION_DISABLED=1` durante o rollback.
 2. Parar somente o Core.
-3. Restaurar SHA/imagem anterior e o SQLite quando aplicável.
-4. Subir o Core.
-5. Validar `/health`, login e painel.
-6. Confirmar containers comerciais com os mesmos IDs/imagens/health da linha
+3. Restaurar SHA/imagem anterior. O SQLite atual pode ser mantido porque não há
+   migration nova nesta release.
+4. Se houver suspeita de corrupção, restaurar o backup verificado e validar
+   com `sqlite3 dev.db "PRAGMA integrity_check;"`.
+5. Subir o Core.
+6. Validar `/health`, login e painel.
+7. Confirmar containers comerciais com os mesmos IDs/imagens/health da linha
    de base.
-7. Não executar `docker compose down`, prune, restart do daemon ou remoção de
+8. Não executar `docker compose down`, prune, restart do daemon ou remoção de
    volumes.
 
 ## Rollback do Core

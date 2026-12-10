@@ -419,6 +419,17 @@ describe("DeployQueueService (fila global)", () => {
 
       expect(deploy.executed).toEqual([]);
       expect((await repo.findById(job.id))?.status).toBe("queued");
+      expect(queue.listPausedJobIds()).toContain(job.id);
+
+      // Remover o gate no mesmo processo NÃO inicia o job antigo.
+      delete process.env.KORRELO_BUILD_ADMISSION_DISABLED;
+      await queue.processNextJob();
+      expect(deploy.executed).toEqual([]);
+
+      // Só um resume explícito libera.
+      await queue.resume(job.id);
+      await queue.processNextJob();
+      expect(deploy.executed).toEqual(["proj-a"]);
     } finally {
       delete process.env.KORRELO_BUILD_ADMISSION_DISABLED;
     }
