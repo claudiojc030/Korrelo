@@ -7,8 +7,31 @@ import {
 
 function files(entries: Record<string, string>) {
   return async (filePath: string) => {
-    if (!(filePath in entries)) throw new Error(`ENOENT: ${filePath}`);
+    if (!(filePath in entries)) {
+      const error = new Error(`ENOENT: ${filePath}`) as NodeJS.ErrnoException;
+      error.code = "ENOENT";
+      throw error;
+    }
     return entries[filePath];
+  };
+}
+
+function inspector(overrides: { running?: boolean; name?: string; missing?: boolean } = {}) {
+  return async (args: string[]) => {
+    if (args[0] !== "inspect") {
+      return { exitCode: 1, stdout: "", stderr: "unsupported", timedOut: false };
+    }
+    if (overrides.missing) {
+      return { exitCode: 1, stdout: "", stderr: "Error: No such object: builder", timedOut: false };
+    }
+    const name = overrides.name ?? "/buildx_buildkit_builder0";
+    const running = overrides.running === false ? "false" : "true";
+    return {
+      exitCode: 0,
+      stdout: `builder-id|4242|${running}|${name}\n`,
+      stderr: "",
+      timedOut: false,
+    };
   };
 }
 
@@ -31,19 +54,13 @@ describe("BuildCgroupReader", () => {
         "usage_usec 5000000\nuser_usec 4000000\nsystem_usec 1000000\nnr_periods 100\nnr_throttled 40\nthrottled_usec 2500000\n",
       ...overrides,
     };
-    const command = async (args: string[]) => {
-      const format = args[2];
-      if (format === "{{.Id}}") return { exitCode: 0, stdout: "builder-id\n", stderr: "", timedOut: false };
-      if (format === "{{.State.Pid}}") return { exitCode: 0, stdout: "4242\n", stderr: "", timedOut: false };
-      return { exitCode: 1, stdout: "", stderr: "not found", timedOut: false };
-    };
     return new BuildCgroupReader({
       containerName: "buildx_buildkit_builder0",
       cgroupRoot: root,
       platform: "linux",
       readFile: files(entries),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      command: command as any,
+      command: inspector() as any,
     });
   }
 
@@ -69,11 +86,12 @@ describe("BuildCgroupReader", () => {
       cgroupRoot: root,
       platform: "linux",
       readFile: files({}),
-      command: async () => ({ exitCode: 1, stdout: "", stderr: "not found", timedOut: false }),
+      command: inspector({ missing: true }),
     });
 
     const sample = await missing.sample();
     expect(sample.available).toBe(false);
+    expect(sample.reason).toBe("container_not_found");
     expect(sample.memoryEvents).toBeNull();
   });
 
@@ -96,16 +114,69 @@ describe("BuildCgroupReader", () => {
       cgroupRoot: root,
       platform: "linux",
       readFile: files(entries),
-      command: async (args: string[]) => {
-        if (args[2] === "{{.Id}}") return { exitCode: 0, stdout: "builder-id\n", stderr: "", timedOut: false };
-        if (args[2] === "{{.State.Pid}}") return { exitCode: 0, stdout: "4242\n", stderr: "", timedOut: false };
-        return { exitCode: 1, stdout: "", stderr: "", timedOut: false };
-      },
+      command: inspector(),
     }).sample();
 
     expect(sample.available).toBe(true);
     expect(sample.cgroupPath).toBe(cgroupPath);
     expect(sample.memoryMaxMb).toBe(1024);
+  });
+
+  it("distingue builder parado, identidade divergente e permissão negada", async () => {
+    const stopped = await new BuildCgroupReader({
+      containerName: "buildx_buildkit_builder0",
+      cgroupRoot: root,
+      platform: "linux",
+      readFile: files({}),
+      command: inspector({ running: false }),
+    }).sample();
+    expect(stopped.available).toBe(false);
+    expect(stopped.reason).toBe("container_not_running");
+
+    const mismatch = await new BuildCgroupReader({
+      containerName: "buildx_buildkit_builder0",
+      cgroupRoot: root,
+      platform: "linux",
+      readFile: files({}),
+      command: inspector({ name: "/outro-container" }),
+    }).sample();
+    expect(mismatch.available).toBe(false);
+    expect(mismatch.reason).toBe("container_identity_mismatch");
+
+    const denied = await new BuildCgroupReader({
+      containerName: "buildx_buildkit_builder0",
+      cgroupRoot: root,
+      platform: "linux",
+      readFile: async () => {
+        const error = new Error("EACCES") as NodeJS.ErrnoException;
+        error.code = "EACCES";
+        throw error;
+      },
+      command: inspector(),
+    }).sample();
+    expect(denied.available).toBe(false);
+    expect(denied.reason).toBe("permission_denied");
+    expect(denied.detail).toContain("EACCES");
+  });
+
+  it("marca leitura parcial quando memory.events falta, sem inventar OOM", async () => {
+    const entries: Record<string, string> = {
+      "/proc/4242/cgroup": "0::/system.slice/docker-builder.scope\n",
+      [path.join(cgroupPath, "memory.current")]: "734003200\n",
+      [path.join(cgroupPath, "memory.max")]: "1073741824\n",
+    };
+    const sample = await new BuildCgroupReader({
+      containerName: "buildx_buildkit_builder0",
+      cgroupRoot: root,
+      platform: "linux",
+      readFile: files(entries),
+      command: inspector(),
+    }).sample();
+
+    expect(sample.available).toBe(true);
+    expect(sample.partial).toBe(true);
+    expect(sample.memoryEvents).toBeNull();
+    expect(sample.detail).toContain("memory.events");
   });
 });
 

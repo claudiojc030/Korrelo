@@ -58,6 +58,20 @@ O log do job contém:
 com `memory.current`/`memory.peak`, `memory.max`, `memory.events`,
 `memory.pressure`, PSI do host, `cpu.stat` e motivo de cancelamento.
 
+Campos de indisponibilidade:
+
+- `builder.available`: houve ao menos uma amostra válida.
+- `builder.samplesAvailable` / `samplesUnavailable`.
+- `builder.unavailableReason`: `container_not_found`, `container_not_running`,
+  `container_identity_mismatch`, `permission_denied`, `cgroup_path_not_found`,
+  `inspect_failed`, `pid_unavailable`, `read_failed` ou `no_cgroup_provider`.
+- `builder.unavailableDetail`: código/arquivo curto, sem segredos.
+- `builder.oomObserved`: `false` significa que `memory.events` **não foi lido**;
+  `oomEvents`/`oomKillEvents` vêm `null`, nunca `0` por suposição.
+
+O watchdog registra a transição de disponibilidade no log do build e mantém a
+proteção conservadora do host quando o cgroup não pode ser lido.
+
 ## Limites preservados
 
 - 1024 MB RAM

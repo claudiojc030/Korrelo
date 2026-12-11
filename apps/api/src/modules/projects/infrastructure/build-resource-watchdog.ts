@@ -79,6 +79,15 @@ function envNumber(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function builderTelemetryLabel(cgroup: BuildCgroupSample | null): string {
+  if (!cgroup) return "provider não configurado";
+  if (cgroup.available) {
+    return cgroup.partial ? `ok parcial${cgroup.detail ? `: ${cgroup.detail}` : ""}` : "ok";
+  }
+  const detail = cgroup.detail ? `: ${cgroup.detail}` : "";
+  return `${cgroup.reason ?? "indisponível"}${detail}`;
+}
+
 @Injectable()
 export class BuildResourceWatchdog {
   private readonly logger = new Logger(BuildResourceWatchdog.name);
@@ -131,6 +140,7 @@ export class BuildResourceWatchdog {
     let memoryWindowStartMb: number | null = null;
     let cpuBreaches = 0;
     let builderEventBaseline: { oom: number; oomKill: number } | null = null;
+    let builderTelemetryState: string | null = null;
     let inFlight = false;
     let timer: NodeJS.Timeout | undefined;
 
@@ -149,6 +159,24 @@ export class BuildResourceWatchdog {
           ? await options.cgroupProvider().catch(() => null)
           : null;
         telemetry.record({ resources, cgroup });
+
+        const telemetryState = cgroup
+          ? cgroup.available
+            ? "ok"
+            : `unavailable:${cgroup.reason ?? "read_failed"}`
+          : "no_provider";
+        if (telemetryState !== builderTelemetryState) {
+          builderTelemetryState = telemetryState;
+          if (telemetryState === "ok") {
+            log("[build] watchdog: telemetria do cgroup do builder disponível.");
+          } else {
+            log(
+              `[build] watchdog: telemetria do cgroup do builder INDISPONÍVEL ` +
+                `(${builderTelemetryLabel(cgroup)}). ` +
+                "Mantendo a proteção conservadora pelos sinais do host.",
+            );
+          }
+        }
 
         const thresholds = readBuildThresholds();
         const swapPages = resources.swapActivity.available
@@ -301,7 +329,8 @@ export class BuildResourceWatchdog {
 
         const memoryCriticalReason =
           memoryCriticalTrip && !memoryTrip
-            ? `PSI memória full crítico persistente por ${globalMemoryBreaches} amostras`
+            ? `PSI memória full crítico persistente por ${globalMemoryBreaches} amostras ` +
+              `(telemetria do builder: ${builderTelemetryLabel(cgroup)})`
             : null;
 
         trippedReason = [

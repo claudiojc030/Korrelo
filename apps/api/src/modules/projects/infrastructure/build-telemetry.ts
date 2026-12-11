@@ -37,8 +37,17 @@ export interface BuildTelemetrySummary {
     /** Pico histórico do cgroup (memory.peak); pode incluir builds anteriores. */
     cgroupPeakMemoryMb: number | null;
     maxMemoryMb: number | null;
-    oomEvents: number;
-    oomKillEvents: number;
+    /** true somente se memory.events foi lido em alguma amostra. */
+    oomObserved: boolean;
+    oomEvents: number | null;
+    oomKillEvents: number | null;
+    samplesAvailable: number;
+    samplesUnavailable: number;
+    samplesPartial: number;
+    /** Último motivo sanitizado de indisponibilidade. */
+    unavailableReason: string | null;
+    unavailableDetail: string | null;
+    partialDetail: string | null;
     maxPsiSome: number | null;
     maxPsiFull: number | null;
     maxThrottledUsec: number | null;
@@ -75,6 +84,13 @@ export class BuildTelemetryRecorder {
   private maxSwapActivityPages: number | null = null;
 
   private builderAvailable = false;
+  private builderSamplesAvailable = 0;
+  private builderSamplesUnavailable = 0;
+  private builderSamplesPartial = 0;
+  private builderPartialDetail: string | null = null;
+  private builderUnavailableReason: string | null = null;
+  private builderUnavailableDetail: string | null = null;
+  private builderOomObserved = false;
   private builderContainerId: string | null = null;
   private builderPeakMemoryMb: number | null = null;
   private builderCgroupPeakMb: number | null = null;
@@ -107,18 +123,37 @@ export class BuildTelemetryRecorder {
         : null;
     this.maxSwapActivityPages = maxNullable(this.maxSwapActivityPages, swapPages);
 
-    if (!cgroup?.available) return;
+    if (!cgroup) {
+      this.builderSamplesUnavailable += 1;
+      this.builderUnavailableReason = "no_cgroup_provider";
+      this.builderUnavailableDetail = "orquestrador não forneceu leitura do cgroup";
+      return;
+    }
+    if (!cgroup.available) {
+      this.builderSamplesUnavailable += 1;
+      this.builderUnavailableReason = cgroup.reason ?? "read_failed";
+      this.builderUnavailableDetail = cgroup.detail ?? null;
+      return;
+    }
 
     this.builderAvailable = true;
+    this.builderSamplesAvailable += 1;
+    if (cgroup.partial) {
+      this.builderSamplesPartial += 1;
+      this.builderPartialDetail = cgroup.detail ?? "leitura parcial";
+    }
     this.builderContainerId = cgroup.containerId ?? this.builderContainerId;
     this.builderPeakMemoryMb = maxNullable(this.builderPeakMemoryMb, cgroup.memoryCurrentMb);
     this.builderCgroupPeakMb = maxNullable(this.builderCgroupPeakMb, cgroup.memoryPeakMb);
     this.builderMaxMemoryMb = cgroup.memoryMaxMb ?? this.builderMaxMemoryMb;
-    if (!this.builderEventBaseline && cgroup.memoryEvents) {
-      this.builderEventBaseline = {
-        oom: cgroup.memoryEvents.oom,
-        oomKill: cgroup.memoryEvents.oomKill,
-      };
+    if (cgroup.memoryEvents) {
+      this.builderOomObserved = true;
+      if (!this.builderEventBaseline) {
+        this.builderEventBaseline = {
+          oom: cgroup.memoryEvents.oom,
+          oomKill: cgroup.memoryEvents.oomKill,
+        };
+      }
     }
     const baseline = this.builderEventBaseline;
     if (baseline && cgroup.memoryEvents) {
@@ -172,8 +207,15 @@ export class BuildTelemetryRecorder {
         peakMemoryMb: this.builderPeakMemoryMb,
         cgroupPeakMemoryMb: this.builderCgroupPeakMb,
         maxMemoryMb: this.builderMaxMemoryMb,
-        oomEvents: this.builderOomEvents,
-        oomKillEvents: this.builderOomKillEvents,
+        oomObserved: this.builderOomObserved,
+        oomEvents: this.builderOomObserved ? this.builderOomEvents : null,
+        oomKillEvents: this.builderOomObserved ? this.builderOomKillEvents : null,
+        samplesAvailable: this.builderSamplesAvailable,
+        samplesUnavailable: this.builderSamplesUnavailable,
+        samplesPartial: this.builderSamplesPartial,
+        unavailableReason: this.builderUnavailableReason,
+        unavailableDetail: this.builderUnavailableDetail,
+        partialDetail: this.builderPartialDetail,
         maxPsiSome: this.builderMaxPsiSome,
         maxPsiFull: this.builderMaxPsiFull,
         maxThrottledUsec: this.builderMaxThrottledUsec,

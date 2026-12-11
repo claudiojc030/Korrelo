@@ -67,7 +67,7 @@ function memSequence(values: number[]) {
   };
 }
 
-async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
   const startedAt = Date.now();
   while (!predicate() && Date.now() - startedAt < timeoutMs) {
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -89,7 +89,7 @@ describe("BuildResourceWatchdog", () => {
       },
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitUntil(() => reason.length > 0);
     handle.stop();
 
     expect(reason).toContain("MemAvailable 800 MB");
@@ -304,7 +304,7 @@ describe("BuildResourceWatchdog", () => {
       },
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitUntil(() => reason.length > 0);
     handle.stop();
 
     expect(reason).toContain("swap in/out");
@@ -463,7 +463,7 @@ describe("BuildResourceWatchdog", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 8));
     expect(calls).toBe(0);
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await waitUntil(() => calls === 1);
     handle.stop();
     expect(calls).toBe(1);
   });

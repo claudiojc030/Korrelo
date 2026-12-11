@@ -121,6 +121,7 @@ import { ResourcePreflightService } from "./infrastructure/resource-preflight.se
 import { ResourceHistoryService } from "./infrastructure/resource-history.service";
 import { ResourceProfileService } from "./infrastructure/resource-profile.service";
 import { SequentialDeployRunner } from "./application/sequential-deploy.runner";
+import { adaptContainerOrchestrator } from "./application/sequential-deploy.orchestrator-adapter";
 import { ResolveDeployCommitUseCase } from "./application/resolve-deploy-commit.use-case";
 import { inspectContainerTruth } from "./infrastructure/docker-container-inspector";
 import { DeployLogger } from "./infrastructure/deploy-logger";
@@ -240,28 +241,7 @@ import {
       provide: SequentialDeployRunner,
       useFactory: (orchestrator: ContainerOrchestrator, preflight: ResourcePreflightService, watchdog: BuildResourceWatchdog) =>
         new SequentialDeployRunner(
-          {
-            buildCandidate: (config) => {
-              if (!orchestrator.buildCandidate) throw new Error("orquestrador sem buildCandidate");
-              return orchestrator.buildCandidate(config);
-            },
-            cancelBuild: () => {
-              if (!orchestrator.cancelBuild) return Promise.resolve({ cancelled: false });
-              return orchestrator.cancelBuild();
-            },
-            startStaging: (config) => {
-              if (!orchestrator.startStaging) throw new Error("orquestrador sem startStaging");
-              return orchestrator.startStaging(config);
-            },
-            imageId: (reference) => {
-              if (!orchestrator.imageId) return Promise.resolve(null);
-              return orchestrator.imageId(reference);
-            },
-            containerImageId: (containerName) => {
-              if (!orchestrator.containerImageId) return Promise.resolve(null);
-              return orchestrator.containerImageId(containerName);
-            },
-          },
+          adaptContainerOrchestrator(orchestrator),
           preflight,
           watchdog,
         ),

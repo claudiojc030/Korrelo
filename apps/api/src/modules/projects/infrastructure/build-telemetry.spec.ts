@@ -75,6 +75,9 @@ describe("BuildTelemetryRecorder", () => {
     expect(summary.builder.cgroupPeakMemoryMb).toBe(1100);
     expect(summary.builder.maxMemoryMb).toBe(1024);
     expect(summary.builder.oomKillEvents).toBe(1);
+    expect(summary.builder.oomObserved).toBe(true);
+    expect(summary.builder.samplesAvailable).toBe(2);
+    expect(summary.builder.samplesUnavailable).toBe(0);
     expect(summary.builder.maxThrottledUsec).toBe(2_000);
     expect(formatBuildTelemetry(summary)).toContain('"outcome":"cancelled"');
   });
@@ -90,6 +93,47 @@ describe("BuildTelemetryRecorder", () => {
     const summary = recorder.summary();
     expect(summary.builder.available).toBe(false);
     expect(summary.builder.peakMemoryMb).toBeNull();
+    expect(summary.builder.oomObserved).toBe(false);
+    expect(summary.builder.oomKillEvents).toBeNull();
+    expect(summary.builder.samplesUnavailable).toBe(1);
+    expect(summary.builder.unavailableReason).toBe("read_failed");
     expect(summary.host.minMemAvailableMb).toBe(2800);
+  });
+
+  it("registra motivo sanitizado e não trata OOM=0 como comprovado", () => {
+    const recorder = new BuildTelemetryRecorder({ now: () => 1 });
+    recorder.record({
+      resources: host(),
+      cgroup: {
+        ...cgroup(),
+        available: false,
+        reason: "permission_denied",
+        detail: "memory.current:EACCES",
+      },
+    });
+    const summary = recorder.summary();
+
+    expect(summary.builder.available).toBe(false);
+    expect(summary.builder.unavailableReason).toBe("permission_denied");
+    expect(summary.builder.unavailableDetail).toBe("memory.current:EACCES");
+    expect(summary.builder.oomKillEvents).toBeNull();
+  });
+
+  it("distingue indisponibilidade temporária de definitiva", () => {
+    const recorder = new BuildTelemetryRecorder({ now: () => 1 });
+    recorder.record({
+      resources: host(),
+      cgroup: { ...cgroup(), available: false, reason: "container_not_found" },
+    });
+    recorder.record({
+      resources: host(),
+      cgroup: cgroup(),
+    });
+    const summary = recorder.summary();
+
+    expect(summary.builder.available).toBe(true);
+    expect(summary.builder.samplesAvailable).toBe(1);
+    expect(summary.builder.samplesUnavailable).toBe(1);
+    expect(summary.builder.unavailableReason).toBe("container_not_found");
   });
 });
