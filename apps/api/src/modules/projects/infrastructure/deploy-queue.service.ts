@@ -10,6 +10,7 @@ import { DeployJob, type DeployJobTrigger } from "../domain/deploy-job.entity";
 import type { AdaptiveMemoryResult } from "../domain/adaptive-memory";
 import { WorkerLock } from "./worker-lock";
 import { ResourcePreflightService } from "./resource-preflight.service";
+import { readBuildMemoryRequirementMb } from "./isolated-buildkit-builder";
 import { DeployProjectUseCase } from "../application/deploy-project.use-case";
 import {
   isSequentialBuildEnabledForProject,
@@ -823,6 +824,7 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
 
     const preflight = await this.preflight.check({
       activeBuilds: 0,
+      requiredMemoryMb: readBuildMemoryRequirementMb(),
       stagingReservationMb: effectiveStagingReservationMb,
       productionReservedMb,
       productionLimitMb,

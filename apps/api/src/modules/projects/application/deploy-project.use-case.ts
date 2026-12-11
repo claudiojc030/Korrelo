@@ -1222,8 +1222,10 @@ export class DeployProjectUseCase {
         }
       }
 
-      // 4) Cache de build + imagens dangling.
-      if (!buildOnly) {
+      // 4) Cache de build + imagens dangling. Falhas/cancelamentos preservam
+      // o cache para a próxima tentativa; só limpa após um resultado
+      // concluído (promoção ou staging-only aprovado).
+      if (!buildOnly && (promoted || stagingOnly)) {
         await this.cleanupBuildCache(job, context);
       }
 

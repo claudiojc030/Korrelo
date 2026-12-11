@@ -935,13 +935,13 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     expect(orchestrator.buildPruneCalls).toBe(1);
   });
 
-  it("staging malsucedido TAMBÉM limpa o cache de build", async () => {
+  it("staging malsucedido PRESERVA o cache de build para a próxima tentativa", async () => {
     orchestrator.failStaging = true;
 
     await expect(useCase.executeJob(makeJob())).rejects.toThrow("falha no staging");
 
     expect(orchestrator.promoteCalls).toBe(0);
-    expect(orchestrator.buildPruneCalls).toBe(1);
+    expect(orchestrator.buildPruneCalls).toBe(0);
   });
 
   it("falha na limpeza NÃO altera o resultado do deploy", async () => {

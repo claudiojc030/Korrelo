@@ -31,6 +31,19 @@ describe("orçamento do build", () => {
     ).toBe(1408);
   });
 
+  it("perfil ampliado exige autorização e eleva o requisito para 1536 MB", () => {
+    expect(() =>
+      readBuildMemoryRequirementMb({ KORRELO_BUILD_PROFILE: "extended" }),
+    ).toThrow(/autorização explícita/i);
+
+    expect(
+      readBuildMemoryRequirementMb({
+        KORRELO_BUILD_PROFILE: "extended",
+        KORRELO_BUILD_EXTENDED_AUTHORIZED: "1",
+      }),
+    ).toBe(1536);
+  });
+
   it("respeita um requisito explícito maior sem encolher o do builder", () => {
     expect(
       readBuildMemoryRequirementMb({

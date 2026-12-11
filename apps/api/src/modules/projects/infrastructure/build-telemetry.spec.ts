@@ -60,13 +60,15 @@ describe("BuildTelemetryRecorder", () => {
       }),
     });
     now = 3_000;
-    recorder.finish("cancelled", "OOM no builder");
+    recorder.finish("cancelled", "OOM no builder", "builder_oom", "oom_kill=1");
 
     const summary = recorder.summary();
     expect(summary.durationMs).toBe(2_000);
     expect(summary.samples).toBe(2);
     expect(summary.outcome).toBe("cancelled");
     expect(summary.cancelReason).toBe("OOM no builder");
+    expect(summary.diagnosis).toBe("builder_oom");
+    expect(summary.diagnosisDetail).toBe("oom_kill=1");
     expect(summary.host.minMemAvailableMb).toBe(2400);
     expect(summary.host.maxMemoryPsiFull).toBe(13);
     expect(summary.host.maxCpuPsiFull).toBe(9);

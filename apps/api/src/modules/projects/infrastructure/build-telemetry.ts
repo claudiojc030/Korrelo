@@ -11,6 +11,15 @@ import type { BuildCgroupSample } from "./build-cgroup";
 
 export type BuildTelemetryOutcome = "running" | "completed" | "cancelled" | "failed";
 
+export type BuildDiagnosis =
+  | "none"
+  | "builder_memory_saturation"
+  | "builder_oom"
+  | "host_memory_pressure"
+  | "disk_pressure"
+  | "telemetry_unavailable"
+  | "unknown";
+
 export interface BuildTelemetrySample {
   resources: HostResources;
   cgroup: BuildCgroupSample | null;
@@ -22,6 +31,8 @@ export interface BuildTelemetrySummary {
   durationMs: number;
   outcome: BuildTelemetryOutcome;
   cancelReason: string | null;
+  diagnosis: BuildDiagnosis;
+  diagnosisDetail: string | null;
   samples: number;
   host: {
     minMemAvailableMb: number | null;
@@ -75,6 +86,8 @@ export class BuildTelemetryRecorder {
   private finishedAtMs: number | null = null;
   private outcome: BuildTelemetryOutcome = "running";
   private cancelReason: string | null = null;
+  private diagnosis: BuildDiagnosis = "none";
+  private diagnosisDetail: string | null = null;
   private samples = 0;
 
   private minMemAvailableMb: number | null = null;
@@ -178,10 +191,17 @@ export class BuildTelemetryRecorder {
     );
   }
 
-  finish(outcome: Exclude<BuildTelemetryOutcome, "running">, cancelReason: string | null = null): void {
+  finish(
+    outcome: Exclude<BuildTelemetryOutcome, "running">,
+    cancelReason: string | null = null,
+    diagnosis: BuildDiagnosis = "none",
+    diagnosisDetail: string | null = null,
+  ): void {
     if (this.outcome !== "running") return;
     this.outcome = outcome;
     this.cancelReason = cancelReason;
+    this.diagnosis = diagnosis;
+    this.diagnosisDetail = diagnosisDetail;
     this.finishedAtMs = this.now();
   }
 
@@ -193,6 +213,8 @@ export class BuildTelemetryRecorder {
       durationMs: Math.max(0, finishedAtMs - this.startedAtMs),
       outcome: this.outcome,
       cancelReason: this.cancelReason,
+      diagnosis: this.diagnosis,
+      diagnosisDetail: this.diagnosisDetail,
       samples: this.samples,
       host: {
         minMemAvailableMb: this.minMemAvailableMb,

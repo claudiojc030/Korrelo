@@ -6,7 +6,7 @@ import {
   type HostResourceProvider,
 } from "../../../infrastructure/host-resources";
 import type { BuildCgroupSample } from "./build-cgroup";
-import { BuildTelemetryRecorder } from "./build-telemetry";
+import { BuildTelemetryRecorder, type BuildDiagnosis } from "./build-telemetry";
 
 /**
  * WATCHDOG CONTÍNUO DO BUILD.
@@ -339,7 +339,24 @@ export class BuildResourceWatchdog {
           ...(memoryCriticalReason ? [memoryCriticalReason] : []),
           ...(cpuTrip ? [cpuPsiReason!] : []),
         ].join("; ");
-        telemetry.finish("cancelled", trippedReason);
+        const hostHard =
+          reasons.some(
+            (reason) => reason.startsWith("MemAvailable") || reason.startsWith("swap"),
+          ) || memoryCriticalTrip;
+        const diagnosis: BuildDiagnosis = builderOom
+          ? "builder_oom"
+          : cgroup?.available &&
+              (builderNearLimit || builderPsiHigh) &&
+              (resources.memAvailableMb ?? 0) >= minimumMem
+            ? "builder_memory_saturation"
+            : hostHard
+              ? "host_memory_pressure"
+              : !cgroup || !cgroup.available
+                ? "telemetry_unavailable"
+                : reasons.some((reason) => reason.startsWith("disco"))
+                  ? "disk_pressure"
+                  : "unknown";
+        telemetry.finish("cancelled", trippedReason, diagnosis, trippedReason);
         log(`[build] watchdog CRÍTICO: ${trippedReason}. Cancelando somente o builder isolado.`);
         await options.onCritical(trippedReason);
         stop();

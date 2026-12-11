@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { runCommand } from "../../../infrastructure/command-runner";
 import type { BuildArtifactPruneOutcome } from "../domain/container-orchestrator";
 import { BuildCgroupReader, type BuildCgroupSample } from "./build-cgroup";
+import { resolveBuildProfile } from "../domain/build-profile";
 
 /**
  * BUILDER BUILDKIT ISOLADO (Smart Deploy V3).
@@ -31,6 +32,7 @@ export interface IsolatedBuildConfig {
   cpuPercent: number;
   cpusetCpus: string | null;
   maxParallelism: number;
+  pidsLimit: number;
   cacheMax: string;
   configPath: string;
 }
@@ -43,6 +45,7 @@ export interface IsolatedBuildContext {
     cpuPercent: number;
     cpusetCpus: string | null;
     maxParallelism: number;
+    pidsLimit: number;
   };
 }
 
@@ -61,19 +64,20 @@ function envIntFrom(env: NodeJS.ProcessEnv, name: string, fallback: number): num
 }
 
 export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): IsolatedBuildConfig {
-  const totalMemMb = Math.round(os.totalmem() / 1024 / 1024);
-  // Default proporcional ao host: nunca entrega 1,5 GB numa máquina de 2 GB.
-  // O teto de 1536 MB evita que uma VPS de 4 GB reserve memória demais.
-  const safeDefaultMemory = Math.min(
-    1536,
-    Math.max(512, Math.floor(totalMemMb * 0.25)),
-  );
-  const memoryMb = envIntFrom(env, "KORRELO_BUILDKIT_MEMORY_MB", safeDefaultMemory);
+  const explicitMemory = envIntFrom(env, "KORRELO_BUILDKIT_MEMORY_MB", 0);
+  const profile = resolveBuildProfile(env);
+  // Default absoluto: 1024 MB (economia). O perfil ampliado exige autorização
+  // explícita e nunca é ativado só porque o host tem memória livre.
+  const memoryMb = explicitMemory > 0 ? explicitMemory : profile.memoryMb;
   const cpuPercent = Math.min(
     95,
-    Math.max(10, envIntFrom(env, "KORRELO_BUILDKIT_CPU_PERCENT", DEFAULT_BUILDER_CPU_PERCENT)),
+    Math.max(
+      10,
+      envIntFrom(env, "KORRELO_BUILDKIT_CPU_PERCENT", profile.cpuPercent ?? DEFAULT_BUILDER_CPU_PERCENT),
+    ),
   );
   const maxParallelism = Math.max(1, envIntFrom(env, "KORRELO_BUILDKIT_MAX_PARALLELISM", 1));
+  const pidsLimit = Math.max(32, envIntFrom(env, "KORRELO_BUILDKIT_PIDS_LIMIT", 256));
   const cacheMax = (env.KORRELO_BUILDKIT_CACHE_MAX ?? "2GB").trim() || "2GB";
   const cpuset = (env.KORRELO_BUILDKIT_CPUSET ?? DEFAULT_BUILDER_CPUSET).trim();
   const name =
@@ -86,6 +90,7 @@ export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): I
     cpuPercent,
     cpusetCpus: cpuset.length > 0 ? cpuset : null,
     maxParallelism,
+    pidsLimit,
     cacheMax,
     configPath: path.join(stateDir, `${name}.buildkitd.toml`),
   };
@@ -269,6 +274,10 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
           `Builder isolado "${config.name}" não iniciou: ${this.errorText(boot)}`,
         );
       }
+      const pids = await this.applyPidsLimit(config);
+      if (!pids.ok) {
+        throw new Error(`Builder isolado sem pids.max comprovado: ${pids.detail}`);
+      }
     }
 
     const verified = await this.verifyBuilderLimits(config);
@@ -284,6 +293,10 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
       const boot = await this.exec(["buildx", "inspect", "--bootstrap", config.name], BUILDX_TIMEOUT_MS);
       if (boot.exitCode !== 0) {
         throw new Error(`Builder isolado não reiniciou: ${this.errorText(boot)}`);
+      }
+      const pids = await this.applyPidsLimit(config);
+      if (!pids.ok) {
+        throw new Error(`Builder isolado recriado sem pids.max comprovado: ${pids.detail}`);
       }
       const rechecked = await this.verifyBuilderLimits(config);
       if (!rechecked.ok) {
@@ -305,12 +318,13 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
         cpuPercent: config.cpuPercent,
         cpusetCpus: config.cpusetCpus,
         maxParallelism: config.maxParallelism,
+        pidsLimit: config.pidsLimit,
       },
     };
     this.ensured = context;
     this.logger.log(
       `[build] builder isolado pronto: ${config.name} ` +
-        `(mem=${config.memoryMb}MB, cpu=${config.cpuPercent}%, parallel=${config.maxParallelism})`,
+        `(mem=${config.memoryMb}MB, cpu=${config.cpuPercent}%, parallel=${config.maxParallelism}, pids=${config.pidsLimit})`,
     );
     return context;
   }
@@ -435,6 +449,20 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     return result.exitCode === 0;
   }
 
+  private async applyPidsLimit(
+    config: IsolatedBuildConfig,
+  ): Promise<{ ok: boolean; detail: string }> {
+    const container = builderContainerName(config.name);
+    const result = await this.exec(
+      ["update", "--pids-limit", String(config.pidsLimit), container],
+      BUILDX_INSPECT_TIMEOUT_MS,
+    );
+    if (result.exitCode !== 0) {
+      return { ok: false, detail: this.errorText(result) };
+    }
+    return { ok: true, detail: `pids=${config.pidsLimit}` };
+  }
+
   private async verifyBuilderLimits(
     config: IsolatedBuildConfig,
   ): Promise<{ ok: boolean; detail: string }> {
@@ -443,7 +471,7 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
       [
         "inspect",
         "--format",
-        "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}|{{.HostConfig.CpuQuota}}|{{.HostConfig.CpuPeriod}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.CpusetCpus}}",
+        "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}|{{.HostConfig.CpuQuota}}|{{.HostConfig.CpuPeriod}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.CpusetCpus}}|{{.HostConfig.PidsLimit}}",
         container,
       ],
       BUILDX_INSPECT_TIMEOUT_MS,
@@ -451,7 +479,7 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     if (result.exitCode !== 0) {
       return { ok: false, detail: `container do builder não inspecionável: ${this.errorText(result)}` };
     }
-    const [memoryRaw, swapRaw, quotaRaw, periodRaw, restart, cpuset] = result.stdout
+    const [memoryRaw, swapRaw, quotaRaw, periodRaw, restart, cpuset, pidsRaw] = result.stdout
       .trim()
       .split("|");
     const expectedMemory = config.memoryMb * 1024 * 1024;
@@ -468,6 +496,10 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     if ((restart ?? "").trim() !== "no") problems.push(`restart=${restart || "?"} (esperado no)`);
     if (config.cpusetCpus && (cpuset ?? "").trim() !== config.cpusetCpus) {
       problems.push(`cpuset=${cpuset || "?"} (esperado ${config.cpusetCpus})`);
+    }
+    const pids = Number.parseInt(pidsRaw ?? "", 10);
+    if (pids !== config.pidsLimit) {
+      problems.push(`pids=${pidsRaw ?? "?"} (esperado ${config.pidsLimit})`);
     }
     return { ok: problems.length === 0, detail: problems.join("; ") };
   }

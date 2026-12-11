@@ -261,6 +261,33 @@ describe("BuildResourceWatchdog", () => {
     expect(handle.telemetry().builder.oomKillEvents).toBe(0);
   });
 
+  it("classifica saturação do builder quando o cgroup está no teto", async () => {
+    let reason = "";
+    const handle = watchdog.start({
+      provider: provider({
+        memAvailableMb: 2800,
+        memoryPressure: { available: true, someAvg10: 25, fullAvg10: 15 },
+      }),
+      cgroupProvider: async () =>
+        cgroup({
+          memoryCurrentMb: 1000,
+          memoryMaxMb: 1024,
+          memoryPressure: { available: true, someAvg10: 25, fullAvg10: 15 },
+        }),
+      minimumMemAvailableMb: 1200,
+      memoryCriticalBreaches: 3,
+      intervalMs: 5,
+      onCritical: (value) => {
+        reason = value;
+      },
+    });
+
+    await waitUntil(() => reason.length > 0);
+    handle.stop();
+
+    expect(handle.telemetry().diagnosis).toBe("builder_memory_saturation");
+  });
+
   it("cancela quando o builder sofre OOM", async () => {
     let reason = "";
     let calls = 0;
@@ -287,6 +314,7 @@ describe("BuildResourceWatchdog", () => {
 
     expect(reason).toContain("OOM no builder");
     expect(handle.telemetry().builder.oomKillEvents).toBeGreaterThan(0);
+    expect(handle.telemetry().diagnosis).toBe("builder_oom");
   });
 
   it("dispara com atividade de swap acima do limite, sem depender de load", async () => {

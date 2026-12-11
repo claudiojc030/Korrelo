@@ -61,7 +61,10 @@ class FakeDocker implements BuilderCommandRunner {
     }
     if (args[0] === "inspect" && args[1] === "--format") {
       const memory = this.limitsCorrect ? MEMORY_MB * 1024 * 1024 : 1;
-      return ok(`${memory}|${memory}|80000|100000|no|0`);
+      return ok(`${memory}|${memory}|80000|100000|no|0|${this.limitsCorrect ? 256 : 1}`);
+    }
+    if (args[0] === "update") {
+      return ok();
     }
     if (args[0] === "ps") {
       if (this.builderContainerLingers && !this.removed) return ok("builder-container-id\n");
@@ -118,6 +121,7 @@ describe("IsolatedBuildKitBuilder", () => {
     expect(opts).toContain("default-load=true");
     expect(opts).toContain("restart-policy=no");
     expect(opts).toContain("cpuset-cpus=0");
+    expect(fake.calls.some((args) => args[0] === "update" && args.includes("--pids-limit"))).toBe(true);
     expect(context.env.BUILDX_BUILDER).toContain("korrelo-buildkit-v3-");
     expect(context.limits.maxParallelism).toBe(1);
   });
@@ -203,11 +207,22 @@ describe("IsolatedBuildKitBuilder", () => {
     expect(CONTAINER).toContain(config.name);
   });
 
-  it("default de memória é proporcional ao host e não fixa CPU 0", () => {
+  it("default de memória é 1024 MB (economia) e perfil ampliado exige autorização", () => {
     const config = readIsolatedBuildConfig({});
-    expect(config.memoryMb).toBeGreaterThanOrEqual(512);
-    expect(config.memoryMb).toBeLessThanOrEqual(1536);
+    expect(config.memoryMb).toBe(1024);
+    expect(config.pidsLimit).toBe(256);
     expect(config.cpusetCpus).toBeNull();
     expect(buildxCreateArgs(config).join(" ")).not.toContain("cpuset-cpus");
+
+    expect(() =>
+      readIsolatedBuildConfig({ KORRELO_BUILD_PROFILE: "extended" }),
+    ).toThrow(/autorização explícita/i);
+
+    const extended = readIsolatedBuildConfig({
+      KORRELO_BUILD_PROFILE: "extended",
+      KORRELO_BUILD_EXTENDED_AUTHORIZED: "1",
+    });
+    expect(extended.memoryMb).toBe(1280);
+    expect(extended.cpuPercent).toBe(60);
   });
 });
