@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { runCommand } from "../../../infrastructure/command-runner";
 import type { BuildArtifactPruneOutcome } from "../domain/container-orchestrator";
 import { BuildCgroupReader, type BuildCgroupSample } from "./build-cgroup";
-import { resolveBuildProfile } from "../domain/build-profile";
+import { resolveBuildProfile, type BuildProfileName } from "../domain/build-profile";
 
 /**
  * BUILDER BUILDKIT ISOLADO (Smart Deploy V3).
@@ -33,12 +33,16 @@ export interface IsolatedBuildConfig {
   cpusetCpus: string | null;
   maxParallelism: number;
   pidsLimit: number;
+  profileName: BuildProfileName;
+  legacyOverride: boolean;
   cacheMax: string;
   configPath: string;
 }
 
 export interface IsolatedBuildContext {
   builderName: string;
+  profileName: BuildProfileName;
+  legacyOverride: boolean;
   env: NodeJS.ProcessEnv;
   limits: {
     memoryMb: number;
@@ -64,11 +68,8 @@ function envIntFrom(env: NodeJS.ProcessEnv, name: string, fallback: number): num
 }
 
 export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): IsolatedBuildConfig {
-  const explicitMemory = envIntFrom(env, "KORRELO_BUILDKIT_MEMORY_MB", 0);
   const profile = resolveBuildProfile(env);
-  // Default absoluto: 1024 MB (economia). O perfil ampliado exige autorização
-  // explícita e nunca é ativado só porque o host tem memória livre.
-  const memoryMb = explicitMemory > 0 ? explicitMemory : profile.memoryMb;
+  const memoryMb = profile.memoryMb;
   const cpuPercent = Math.min(
     95,
     Math.max(
@@ -91,6 +92,8 @@ export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): I
     cpusetCpus: cpuset.length > 0 ? cpuset : null,
     maxParallelism,
     pidsLimit,
+    profileName: profile.name,
+    legacyOverride: profile.legacyOverride === true && !env.KORRELO_BUILD_PROFILE,
     cacheMax,
     configPath: path.join(stateDir, `${name}.buildkitd.toml`),
   };
@@ -238,13 +241,25 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     return this.createCgroupReader().sample();
   }
 
+  private async cachedBuilderIsValid(
+    context: IsolatedBuildContext,
+    config: IsolatedBuildConfig,
+  ): Promise<boolean> {
+    if (context.builderName !== config.name) return false;
+    if (context.limits.memoryMb !== config.memoryMb) return false;
+    if (context.limits.cpuPercent !== config.cpuPercent) return false;
+    if (context.limits.maxParallelism !== config.maxParallelism) return false;
+    if (context.limits.pidsLimit !== config.pidsLimit) return false;
+    if (!(await this.inspectBuilder(config.name))) return false;
+    return (await this.verifyBuilderLimits(config)).ok;
+  }
+
   /**
    * Garante que o builder dedicado existe e que os limites REAIS estão no
    * container. Se algo não puder ser comprovado, falha fechado: o build não
    * pode cair no builder padrão do daemon de produção.
    */
   async ensure(): Promise<IsolatedBuildContext> {
-    if (this.ensured) return this.ensured;
     if ((process.env.KORRELO_ISOLATED_BUILD ?? "").trim().toLowerCase() === "off") {
       throw new Error(
         "Build isolado está DESLIGADO por KORRELO_ISOLATED_BUILD=off. " +
@@ -253,6 +268,13 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     }
 
     const config = this.config;
+    if (this.ensured) {
+      if (await this.cachedBuilderIsValid(this.ensured, config)) {
+        return this.ensured;
+      }
+      this.ensured = null;
+    }
+
     await this.assertCompatibleEnvironment();
     await fs.mkdir(path.dirname(config.configPath), { recursive: true });
     await fs.writeFile(config.configPath, buildkitdConfigToml(config.maxParallelism), {
@@ -309,6 +331,8 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
 
     const context: IsolatedBuildContext = {
       builderName: config.name,
+      profileName: config.profileName,
+      legacyOverride: config.legacyOverride,
       env: {
         BUILDX_BUILDER: config.name,
         KORRELO_ISOLATED_BUILD: "1",
@@ -322,9 +346,11 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
       },
     };
     this.ensured = context;
+    await this.cleanupStaleKorreloBuilders(config);
     this.logger.log(
       `[build] builder isolado pronto: ${config.name} ` +
-        `(mem=${config.memoryMb}MB, cpu=${config.cpuPercent}%, parallel=${config.maxParallelism}, pids=${config.pidsLimit})`,
+        `(profile=${config.profileName}${config.legacyOverride ? "/legacy" : ""}, mem=${config.memoryMb}MB, ` +
+        `cpu=${config.cpuPercent}%, swap=0, parallel=${config.maxParallelism}, pids=${config.pidsLimit})`,
     );
     return context;
   }
@@ -449,6 +475,47 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     return result.exitCode === 0;
   }
 
+  /**
+   * Remove builders ANTIGOS do Korrelo (troca Economy/Extended), sempre por
+   * nome explícito e com `--keep-state`. Nunca usa prune global, nunca toca
+   * imagens/containers comerciais.
+   */
+  private async cleanupStaleKorreloBuilders(config: IsolatedBuildConfig): Promise<void> {
+    if (config.name !== `korrelo-buildkit-v3-${config.memoryMb}m-${config.cpuPercent}p-${config.maxParallelism}j`) {
+      // Nome customizado pelo operador: não presumir que outros builders são
+      // nossos.
+      return;
+    }
+    const result = await this.exec(
+      [
+        "ps",
+        "-a",
+        "--filter",
+        "name=buildx_buildkit_korrelo-buildkit-v3-",
+        "--format",
+        "{{.Names}}",
+      ],
+      BUILDX_INSPECT_TIMEOUT_MS,
+    );
+    if (result.exitCode !== 0) return;
+
+    const currentContainer = builderContainerName(config.name);
+    for (const container of result.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
+      if (container === currentContainer) continue;
+      const match = /^buildx_buildkit_(korrelo-buildkit-v3-.+)0$/.exec(container);
+      if (!match) continue;
+      const staleBuilder = match[1];
+      if (staleBuilder === config.name) continue;
+      const removed = await this.exec(
+        ["buildx", "rm", "--force", "--keep-state", staleBuilder],
+        BUILDX_CANCEL_TIMEOUT_MS,
+      );
+      if (removed.exitCode === 0) {
+        this.logger.warn(`[build] builder antigo do Korrelo removido: ${staleBuilder}`);
+      }
+    }
+  }
+
   private async applyPidsLimit(
     config: IsolatedBuildConfig,
   ): Promise<{ ok: boolean; detail: string }> {
@@ -471,7 +538,7 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
       [
         "inspect",
         "--format",
-        "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}|{{.HostConfig.CpuQuota}}|{{.HostConfig.CpuPeriod}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.CpusetCpus}}|{{.HostConfig.PidsLimit}}",
+        "{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}|{{.HostConfig.CpuQuota}}|{{.HostConfig.CpuPeriod}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.CpusetCpus}}|{{.HostConfig.PidsLimit}}|{{.State.Running}}",
         container,
       ],
       BUILDX_INSPECT_TIMEOUT_MS,
@@ -479,9 +546,8 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     if (result.exitCode !== 0) {
       return { ok: false, detail: `container do builder não inspecionável: ${this.errorText(result)}` };
     }
-    const [memoryRaw, swapRaw, quotaRaw, periodRaw, restart, cpuset, pidsRaw] = result.stdout
-      .trim()
-      .split("|");
+    const [memoryRaw, swapRaw, quotaRaw, periodRaw, restart, cpuset, pidsRaw, running] =
+      result.stdout.trim().split("|");
     const expectedMemory = config.memoryMb * 1024 * 1024;
     const expectedQuota = Math.round((config.cpuPercent / 100) * BUILDER_CPU_PERIOD);
     const memory = Number.parseInt(memoryRaw ?? "", 10);
@@ -494,6 +560,9 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
     if (quota !== expectedQuota) problems.push(`cpu-quota=${quotaRaw} (esperado ${expectedQuota})`);
     if (period !== BUILDER_CPU_PERIOD) problems.push(`cpu-period=${periodRaw} (esperado ${BUILDER_CPU_PERIOD})`);
     if ((restart ?? "").trim() !== "no") problems.push(`restart=${restart || "?"} (esperado no)`);
+    if ((running ?? "").trim() !== "true") {
+      problems.push(`running=${running || "?"} (esperado true)`);
+    }
     if (config.cpusetCpus && (cpuset ?? "").trim() !== config.cpusetCpus) {
       problems.push(`cpuset=${cpuset || "?"} (esperado ${config.cpusetCpus})`);
     }

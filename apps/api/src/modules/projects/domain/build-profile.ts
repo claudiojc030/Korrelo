@@ -18,6 +18,8 @@ export interface BuildProfile {
   cpuPercent: number;
   /** true apenas para o perfil Ampliado com autorização explícita. */
   extendedAuthorized: boolean;
+  /** Compatibilidade: memória explícita sem KORRELO_BUILD_PROFILE. */
+  legacyOverride?: boolean;
 }
 
 export const BUILD_PROFILES = {
@@ -38,14 +40,45 @@ function truthy(value: string | undefined): boolean {
 }
 
 export function resolveBuildProfile(env: NodeJS.ProcessEnv = process.env): BuildProfile {
-  const requested = (env.KORRELO_BUILD_PROFILE ?? "economy").trim().toLowerCase();
-  if (requested !== "economy" && requested !== "extended") {
+  const rawProfile = env.KORRELO_BUILD_PROFILE?.trim().toLowerCase();
+  const explicitMemoryRaw = env.KORRELO_BUILDKIT_MEMORY_MB?.trim() ?? "";
+  const explicitMemory = /^\d+$/.test(explicitMemoryRaw)
+    ? Number.parseInt(explicitMemoryRaw, 10)
+    : 0;
+  if (explicitMemoryRaw && explicitMemory <= 0) {
     throw new BuildProfileNotAuthorizedError(
-      `Perfil de build inválido: "${requested}". Use "economy" ou "extended".`,
+      `KORRELO_BUILDKIT_MEMORY_MB inválido: "${explicitMemoryRaw}". ` +
+        "Use um inteiro positivo ou remova a variável.",
     );
   }
 
-  if (requested === "economy") {
+  // Compatibilidade: instalações antigas sem KORRELO_BUILD_PROFILE continuam
+  // usando o override explícito de memória que já existia. Isso não "ativa"
+  // o perfil ampliado; é um override legado do operador.
+  if (!rawProfile) {
+    return {
+      name: "economy",
+      memoryMb: explicitMemory > 0 ? explicitMemory : BUILD_PROFILES.economy.memoryMb,
+      cpuPercent: BUILD_PROFILES.economy.cpuPercent,
+      extendedAuthorized: false,
+      legacyOverride: explicitMemory > 0,
+    };
+  }
+
+  if (rawProfile !== "economy" && rawProfile !== "extended") {
+    throw new BuildProfileNotAuthorizedError(
+      `Perfil de build inválido: "${rawProfile}". Use "economy" ou "extended".`,
+    );
+  }
+
+  if (rawProfile === "economy") {
+    if (explicitMemory > 0 && explicitMemory !== BUILD_PROFILES.economy.memoryMb) {
+      throw new BuildProfileNotAuthorizedError(
+        `Perfil Economy exige ${BUILD_PROFILES.economy.memoryMb} MB, mas ` +
+          `KORRELO_BUILDKIT_MEMORY_MB=${explicitMemory}. ` +
+          "Nenhum build foi iniciado; remova ou corrija a variável conflitante.",
+      );
+    }
     return {
       name: "economy",
       ...BUILD_PROFILES.economy,
@@ -58,6 +91,14 @@ export function resolveBuildProfile(env: NodeJS.ProcessEnv = process.env): Build
       "Perfil de build Ampliado exige autorização explícita " +
         "(KORRELO_BUILD_PROFILE=extended e KORRELO_BUILD_EXTENDED_AUTHORIZED=1). " +
         "Nenhum build foi iniciado.",
+    );
+  }
+
+  if (explicitMemory > 0 && explicitMemory !== BUILD_PROFILES.extended.memoryMb) {
+    throw new BuildProfileNotAuthorizedError(
+      `Perfil Ampliado exige ${BUILD_PROFILES.extended.memoryMb} MB, mas ` +
+        `KORRELO_BUILDKIT_MEMORY_MB=${explicitMemory}. ` +
+        "Nenhum build foi iniciado; remova ou corrija a variável conflitante.",
     );
   }
 

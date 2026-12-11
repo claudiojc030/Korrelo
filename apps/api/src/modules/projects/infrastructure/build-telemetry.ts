@@ -25,6 +25,16 @@ export interface BuildTelemetrySample {
   cgroup: BuildCgroupSample | null;
 }
 
+export interface BuildTelemetryBuildInfo {
+  profile: string;
+  memoryMb: number;
+  cpuPercent: number;
+  swapMb: number;
+  pidsLimit: number;
+  builderName: string;
+  legacyOverride: boolean;
+}
+
 export interface BuildTelemetrySummary {
   startedAt: string;
   finishedAt: string;
@@ -34,6 +44,7 @@ export interface BuildTelemetrySummary {
   diagnosis: BuildDiagnosis;
   diagnosisDetail: string | null;
   samples: number;
+  build?: BuildTelemetryBuildInfo & { builderId: string | null };
   host: {
     minMemAvailableMb: number | null;
     maxMemoryPsiSome: number | null;
@@ -68,6 +79,7 @@ export interface BuildTelemetrySummary {
 
 export interface BuildTelemetryRecorderOptions {
   now?: () => number;
+  build?: BuildTelemetryBuildInfo;
 }
 
 function maxNullable(current: number | null, value: number | null | undefined): number | null {
@@ -82,6 +94,8 @@ function minNullable(current: number | null, value: number | null | undefined): 
 
 export class BuildTelemetryRecorder {
   private readonly now: () => number;
+  private readonly buildInfo: BuildTelemetryBuildInfo | null;
+  private builderId: string | null = null;
   private readonly startedAtMs: number;
   private finishedAtMs: number | null = null;
   private outcome: BuildTelemetryOutcome = "running";
@@ -118,6 +132,7 @@ export class BuildTelemetryRecorder {
 
   constructor(options: BuildTelemetryRecorderOptions = {}) {
     this.now = options.now ?? (() => Date.now());
+    this.buildInfo = options.build ? { ...options.build } : null;
     this.startedAtMs = this.now();
   }
 
@@ -151,6 +166,7 @@ export class BuildTelemetryRecorder {
 
     this.builderAvailable = true;
     this.builderSamplesAvailable += 1;
+    this.builderId = cgroup.containerId ?? this.builderId;
     if (cgroup.partial) {
       this.builderSamplesPartial += 1;
       this.builderPartialDetail = cgroup.detail ?? "leitura parcial";
@@ -216,6 +232,9 @@ export class BuildTelemetryRecorder {
       diagnosis: this.diagnosis,
       diagnosisDetail: this.diagnosisDetail,
       samples: this.samples,
+      ...(this.buildInfo
+        ? { build: { ...this.buildInfo, builderId: this.builderId } }
+        : {}),
       host: {
         minMemAvailableMb: this.minMemAvailableMb,
         maxMemoryPsiSome: this.maxMemoryPsiSome,

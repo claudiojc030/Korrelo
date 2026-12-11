@@ -16,8 +16,10 @@ class FakeDocker implements BuilderCommandRunner {
   readonly calls: string[][] = [];
   builderExists = false;
   limitsCorrect = true;
+  inspectMemoryMb = MEMORY_MB;
   removeBuilderFails = false;
   builderContainerLingers = false;
+  builderContainers: string[] | null = null;
   failBuildxVersion = false;
   private removed = false;
 
@@ -60,13 +62,16 @@ class FakeDocker implements BuilderCommandRunner {
       return ok();
     }
     if (args[0] === "inspect" && args[1] === "--format") {
-      const memory = this.limitsCorrect ? MEMORY_MB * 1024 * 1024 : 1;
-      return ok(`${memory}|${memory}|80000|100000|no|0|${this.limitsCorrect ? 256 : 1}`);
+      const memory = this.limitsCorrect ? this.inspectMemoryMb * 1024 * 1024 : 1;
+      return ok(`${memory}|${memory}|80000|100000|no|0|${this.limitsCorrect ? 256 : 1}|true`);
     }
     if (args[0] === "update") {
       return ok();
     }
     if (args[0] === "ps") {
+      if (this.builderContainers !== null && args.includes("--filter")) {
+        return ok(this.builderContainers.join("\n"));
+      }
       if (this.builderContainerLingers && !this.removed) return ok("builder-container-id\n");
       return ok(this.removed ? "" : "builder-container-id\n");
     }
@@ -131,6 +136,47 @@ describe("IsolatedBuildKitBuilder", () => {
     fake.builderExists = true;
     await builderWith(fake).ensure();
     expect(fake.calls.filter((args) => args[0] === "buildx" && args[1] === "create")).toHaveLength(0);
+  });
+
+  it("recria builder removido externamente e invalida o cache de ensure", async () => {
+    const fake = new FakeDocker();
+    const builder = builderWith(fake);
+    await builder.ensure();
+    fake.builderExists = false;
+
+    await builder.ensure();
+
+    expect(fake.calls.filter((args) => args[0] === "buildx" && args[1] === "create")).toHaveLength(2);
+  });
+
+  it("remove builder antigo do outro perfil sem tocar em imagens/containers", async () => {
+    delete process.env.KORRELO_BUILDKIT_MEMORY_MB;
+    process.env.KORRELO_BUILD_PROFILE = "extended";
+    process.env.KORRELO_BUILD_EXTENDED_AUTHORIZED = "1";
+    try {
+      const fake = new FakeDocker();
+      fake.inspectMemoryMb = 1280;
+      fake.builderContainers = [
+        "buildx_buildkit_korrelo-buildkit-v3-1024m-60p-1j0",
+        "buildx_buildkit_korrelo-buildkit-v3-1280m-60p-1j0",
+      ];
+      await builderWith(fake).ensure();
+
+      expect(
+        fake.calls.some(
+          (args) =>
+            args[0] === "buildx" &&
+            args[1] === "rm" &&
+            args.includes("korrelo-buildkit-v3-1024m-60p-1j"),
+        ),
+      ).toBe(true);
+      expect(fake.calls.some((args) => args[0] === "system" || args[0] === "image")).toBe(false);
+      expect(fake.calls.some((args) => args[0] === "restart")).toBe(false);
+    } finally {
+      delete process.env.KORRELO_BUILD_PROFILE;
+      delete process.env.KORRELO_BUILD_EXTENDED_AUTHORIZED;
+      process.env.KORRELO_BUILDKIT_MEMORY_MB = String(MEMORY_MB);
+    }
   });
 
   it("recria builder antigo quando o cgroup real não comprova os limites", async () => {

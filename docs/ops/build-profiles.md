@@ -21,6 +21,22 @@ avaliados.
 `KORRELO_BUILDKIT_MEMORY_MB` continua sendo um override explícito de operador.
 O default sem override é **1024 MB**, nunca calculado para cima.
 
+### Conflito entre perfil e memória explícita
+
+- Sem `KORRELO_BUILD_PROFILE`: o override explícito de memória é preservado
+  como **legacy override** (compatibilidade).
+- Com `KORRELO_BUILD_PROFILE=economy`: a memória explícita precisa ser 1024 MB.
+- Com `KORRELO_BUILD_PROFILE=extended`: a memória explícita precisa ser 1280 MB.
+- Qualquer divergência falha fechado antes do build, com mensagem explícita.
+
+### Ciclo de vida do builder
+
+- `ensure()` revalida o builder a cada compilação; se ele foi removido
+  externamente, o cache é invalidado e o builder é recriado/validado.
+- Builder dos outros perfis do Korrelo é removido por nome explícito, com
+  `--keep-state`, ao validar o perfil atual.
+- A limpeza nunca usa prune global e nunca toca imagens/containers comerciais.
+
 ## Admissão
 
 - A fila passa o requisito real do perfil ao preflight.

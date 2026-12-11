@@ -84,6 +84,33 @@ describe("BuildTelemetryRecorder", () => {
     expect(formatBuildTelemetry(summary)).toContain('"outcome":"cancelled"');
   });
 
+  it("registra identidade e limites do perfil no resumo", () => {
+    const recorder = new BuildTelemetryRecorder({
+      now: () => 1,
+      build: {
+        profile: "extended",
+        memoryMb: 1280,
+        cpuPercent: 60,
+        swapMb: 0,
+        pidsLimit: 256,
+        builderName: "korrelo-buildkit-v3-1280m-60p-1j",
+        legacyOverride: false,
+      },
+    });
+    recorder.record({ resources: host(), cgroup: cgroup() });
+    const summary = recorder.summary();
+
+    expect(summary.build).toMatchObject({
+      profile: "extended",
+      memoryMb: 1280,
+      cpuPercent: 60,
+      swapMb: 0,
+      pidsLimit: 256,
+      builderName: "korrelo-buildkit-v3-1280m-60p-1j",
+      builderId: "builder-id",
+    });
+  });
+
   it("mantém resumo válido quando o cgroup está indisponível", () => {
     const recorder = new BuildTelemetryRecorder({ now: () => 1 });
     recorder.record({

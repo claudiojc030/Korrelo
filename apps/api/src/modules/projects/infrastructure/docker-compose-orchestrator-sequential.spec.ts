@@ -66,7 +66,8 @@ describe("DockerComposeOrchestrator - pipeline sequencial", () => {
     const args = compose!.args.join(" ");
     expect(args).toContain("compose");
     expect(args).toContain("docker-compose.korrelo.job-1.yml");
-    expect(args).toContain("build app_staging");
+    expect(args).toContain("build");
+    expect(args).toContain("app_staging");
     expect(args).not.toContain(" up ");
     expect(compose!.env?.KORRELO_IMAGE_TAG).toBe("commit-aaaaaaabbbbb");
   });
@@ -84,6 +85,7 @@ describe("DockerComposeOrchestrator - pipeline sequencial", () => {
 
     const compose = calls.find((call) => call.command === "docker" && call.args.includes("compose"));
     expect(compose?.env?.BUILDX_BUILDER).toBe("korrelo-buildkit-test");
+    expect(compose?.args.join(" ")).toContain("--builder korrelo-buildkit-test");
     expect(compose?.env?.KORRELO_IMAGE_TAG).toBe("commit-aaaaaaabbbbb");
     expect(builder.ensure).toHaveBeenCalledTimes(1);
   });

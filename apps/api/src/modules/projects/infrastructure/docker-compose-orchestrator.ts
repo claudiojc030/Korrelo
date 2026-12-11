@@ -185,6 +185,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
       "compose",
       ...this.composeFileArgs(config),
       "build",
+      ...(isolation.builderName ? ["--builder", isolation.builderName] : []),
       "app_staging",
     ]);
     try {

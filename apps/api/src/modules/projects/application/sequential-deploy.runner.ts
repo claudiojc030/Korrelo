@@ -7,6 +7,7 @@ import {
   type BuildTelemetrySummary,
 } from "../infrastructure/build-telemetry";
 import { readBuildThresholds } from "../../../infrastructure/host-resources";
+import { readIsolatedBuildConfig } from "../infrastructure/isolated-buildkit-builder";
 
 /**
  * PIPELINE SEQUENCIAL (Smart Deploy V2) — preparação de build e staging.
@@ -195,7 +196,18 @@ export class SequentialDeployRunner {
       const buildStartedAt = Date.now();
       let watchdogCancelReason: string | null = null;
       let telemetryLine = "";
-      const telemetry = new BuildTelemetryRecorder();
+      const buildConfig = readIsolatedBuildConfig();
+      const telemetry = new BuildTelemetryRecorder({
+        build: {
+          profile: buildConfig.legacyOverride ? "economy/legacy-override" : buildConfig.profileName,
+          memoryMb: buildConfig.memoryMb,
+          cpuPercent: buildConfig.cpuPercent,
+          swapMb: 0,
+          pidsLimit: buildConfig.pidsLimit,
+          builderName: buildConfig.name,
+          legacyOverride: buildConfig.legacyOverride,
+        },
+      });
       const buildPromise = this.orchestrator.buildCandidate(input.config);
       const canCancelBuild = typeof this.orchestrator.cancelBuild === "function";
       const cgroupProvider =
