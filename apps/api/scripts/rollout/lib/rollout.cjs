@@ -167,6 +167,7 @@ function defaultConfig(repoRoot) {
     pm2Apps: ["korrelo-api", "korrelo-web"],
     apiHealthUrl: "http://127.0.0.1:3001/health",
     webHealthUrl: "http://127.0.0.1:3000/",
+    mesattaHealthUrl: "https://mesatta.com.br/health/ready",
     lockPath: defaultLockPath(),
     drainFilePath: path.join(os.homedir(), ".korrelo", "worker-drain"),
     statusDir: path.join(os.homedir(), ".korrelo", "rollouts"),

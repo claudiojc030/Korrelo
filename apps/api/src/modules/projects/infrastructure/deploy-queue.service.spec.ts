@@ -1699,6 +1699,23 @@ describe("DeployQueueService (fila global)", () => {
     expect(restarted.getBuildWindow().active).toBe(false);
   });
 
+  it("WorkerLock externo impede o worker de iniciar um job (barreira de atualização)", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const deploy = new FakeDeployProject();
+    const queue = buildQueue(repo, new FakePreflight(), deploy);
+    const external = new WorkerLock();
+    expect(await external.acquire()).toBe(true);
+    try {
+      await queue.enqueue({ projectId: "p1", commitSha: "sha", branch: "main", trigger: "webhook" });
+      await queue.processNextJob();
+      expect(deploy.executed).toEqual([]);
+    } finally {
+      await external.release();
+    }
+    await queue.processNextJob();
+    expect(deploy.executed).toEqual(["p1"]);
+  });
+
   it("armar a janela é recusado enquanto o WorkerLock está ocupado", async () => {
     const repo = new InMemoryDeployJobRepository();
     const projectRepo = new FakeProjectRepository();
