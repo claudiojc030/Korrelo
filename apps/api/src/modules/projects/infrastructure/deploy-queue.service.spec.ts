@@ -169,19 +169,31 @@ class FakeProjectRepository {
 describe("DeployQueueService (fila global)", () => {
   let lockDir: string;
   let previousLockDir: string | undefined;
+  let windowDir: string;
+  let previousWindowFile: string | undefined;
 
   beforeEach(() => {
     lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "korrelo-lock-"));
     previousLockDir = process.env.KORRELO_LOCK_DIR;
     process.env.KORRELO_LOCK_DIR = lockDir;
+    windowDir = fs.mkdtempSync(path.join(os.tmpdir(), "korrelo-window-"));
+    previousWindowFile = process.env.KORRELO_BUILD_EXCLUSIVE_FILE;
+    process.env.KORRELO_BUILD_EXCLUSIVE_FILE = path.join(windowDir, "build-exclusive.json");
   });
 
   afterEach(() => {
     if (previousLockDir === undefined) delete process.env.KORRELO_LOCK_DIR;
     else process.env.KORRELO_LOCK_DIR = previousLockDir;
+    if (previousWindowFile === undefined) delete process.env.KORRELO_BUILD_EXCLUSIVE_FILE;
+    else process.env.KORRELO_BUILD_EXCLUSIVE_FILE = previousWindowFile;
     delete process.env.KORRELO_SEQUENTIAL_PROJECTS;
     delete process.env.KORRELO_SEQUENTIAL_BUILD;
+    delete process.env.KORRELO_BUILD_PROFILE;
+    delete process.env.KORRELO_BUILD_EXTENDED_AUTHORIZED;
+    delete process.env.KORRELO_BUILDKIT_MEMORY_MB;
+    delete process.env.KORRELO_BUILDKIT_CPU_PERCENT;
     fs.rmSync(lockDir, { recursive: true, force: true });
+    fs.rmSync(windowDir, { recursive: true, force: true });
   });
 
   function buildQueue(
@@ -1563,6 +1575,142 @@ describe("DeployQueueService (fila global)", () => {
       expect(deploy.executed).toEqual(["proj-a"]);
     } finally {
       delete process.env.KORRELO_DRAIN_FILE;
+    }
+  });
+
+  it("janela exclusiva: bloqueia fila, autoriza um único Build Only e exige Economy para release", async () => {
+    process.env.KORRELO_BUILD_PROFILE = "extended";
+    process.env.KORRELO_BUILD_EXTENDED_AUTHORIZED = "1";
+    process.env.KORRELO_BUILDKIT_MEMORY_MB = "1280";
+    process.env.KORRELO_BUILDKIT_CPU_PERCENT = "60";
+
+    const repo = new InMemoryDeployJobRepository();
+    const deploy = new FakeDeployProject();
+    const projectRepo = new FakeProjectRepository();
+    projectRepo.projects = [{ id: "p1", name: "Um" }, { id: "p2", name: "Dois" }];
+    const queue = buildQueue(repo, new FakePreflight(), deploy, projectRepo);
+
+    // Job já enfileirado ANTES da ativação.
+    const older = await queue.enqueue({
+      projectId: "p2",
+      commitSha: "sha-old",
+      branch: "main",
+      trigger: "manual",
+    });
+    await queue.armBuildWindow("p1");
+
+    await expect(
+      queue.enqueue({ projectId: "p2", commitSha: "sha-x", branch: "main", trigger: "manual" }),
+    ).rejects.toThrow(/Janela exclusiva/);
+    await expect(
+      queue.enqueue({ projectId: "p1", commitSha: "sha-x", branch: "main", trigger: "staging" }),
+    ).rejects.toThrow(/Janela exclusiva/);
+
+    const build = await queue.enqueue({
+      projectId: "p1",
+      commitSha: "sha-build",
+      branch: "main",
+      trigger: "build",
+    });
+    expect(build.created).toBe(true);
+    expect(queue.getBuildWindow().snapshot).toMatchObject({
+      state: "reserved",
+      authorizedJobId: build.job.id,
+    });
+
+    // Segundo Build Only é recusado (autorização de uso único).
+    await expect(
+      queue.enqueue({ projectId: "p1", commitSha: "sha-other", branch: "main", trigger: "build" }),
+    ).rejects.toThrow(/já possui um Build Only/);
+
+    // Reservado ainda não roda, e o job antigo também não.
+    await queue.processNextJob();
+    expect(deploy.executed).toEqual([]);
+    expect((await repo.findById(older.job.id))?.status).toBe("queued");
+
+    // Autorização só vale para o jobId reservado.
+    await expect(queue.authorizeBuildWindow("outro-job")).rejects.toThrow(/não encontrado|não corresponde/);
+    await queue.authorizeBuildWindow(build.job.id);
+    await queue.processNextJob();
+    expect(deploy.executed).toEqual([]);
+
+    // Ready libera SOMENTE o job autorizado, mesmo não sendo o mais antigo.
+    await queue.readyBuildWindow();
+    await queue.processNextJob();
+    expect(deploy.executed).toEqual(["p1"]);
+    expect(queue.getBuildWindow().snapshot?.state).toBe("recovery_required");
+
+    // Retry continua bloqueado enquanto a janela existir.
+    await expect(queue.retry(older.job.id)).rejects.toThrow(/Janela exclusiva/);
+
+    await repo.save((await repo.findById(build.job.id))!.withStatus("succeeded"));
+
+    // Perfil ainda Extended: release recusado.
+    await expect(queue.releaseBuildWindow()).rejects.toThrow(/Economy|economy|esperado/);
+
+    // Perfil Economy real: release libera e a fila antiga retoma.
+    process.env.KORRELO_BUILD_PROFILE = "economy";
+    process.env.KORRELO_BUILDKIT_MEMORY_MB = "1024";
+    delete process.env.KORRELO_BUILD_EXTENDED_AUTHORIZED;
+    await queue.releaseBuildWindow();
+    expect(queue.getBuildWindow().active).toBe(false);
+    await queue.processNextJob();
+    expect(deploy.executed).toEqual(["p1", "p2"]);
+  });
+
+  it("restart do Core durante ready invalida a execução e exige recuperação explícita", async () => {
+    process.env.KORRELO_BUILD_PROFILE = "extended";
+    process.env.KORRELO_BUILD_EXTENDED_AUTHORIZED = "1";
+    process.env.KORRELO_BUILDKIT_MEMORY_MB = "1280";
+    process.env.KORRELO_BUILDKIT_CPU_PERCENT = "60";
+
+    const repo = new InMemoryDeployJobRepository();
+    const deploy = new FakeDeployProject();
+    const projectRepo = new FakeProjectRepository();
+    projectRepo.projects = [{ id: "p1", name: "Um" }];
+    const first = buildQueue(repo, new FakePreflight(), deploy, projectRepo);
+    await first.armBuildWindow("p1");
+    const build = await first.enqueue({
+      projectId: "p1",
+      commitSha: "sha-build",
+      branch: "main",
+      trigger: "build",
+    });
+    await first.authorizeBuildWindow(build.job.id);
+    await first.readyBuildWindow();
+
+    const restarted = buildQueue(repo, new FakePreflight(), deploy, projectRepo);
+    (restarted as unknown as { recoverBuildWindowOnStartup(): void }).recoverBuildWindowOnStartup();
+    expect(restarted.getBuildWindow().snapshot).toMatchObject({
+      state: "recovery_required",
+      reason: "process-restarted-during-window",
+    });
+
+    await restarted.processNextJob();
+    expect(deploy.executed).toEqual([]);
+
+    // O job autorizado ficou na fila; o release exige cancelá-lo.
+    await expect(restarted.releaseBuildWindow()).rejects.toThrow(/queued/);
+    await restarted.cancel(build.job.id);
+    process.env.KORRELO_BUILD_PROFILE = "economy";
+    process.env.KORRELO_BUILDKIT_MEMORY_MB = "1024";
+    delete process.env.KORRELO_BUILD_EXTENDED_AUTHORIZED;
+    await restarted.releaseBuildWindow();
+    expect(restarted.getBuildWindow().active).toBe(false);
+  });
+
+  it("armar a janela é recusado enquanto o WorkerLock está ocupado", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const projectRepo = new FakeProjectRepository();
+    projectRepo.projects = [{ id: "p1", name: "Um" }];
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject(), projectRepo);
+    const external = new WorkerLock();
+    expect(await external.acquire()).toBe(true);
+    try {
+      await expect(queue.armBuildWindow("p1")).rejects.toThrow(/processando um job/);
+      expect(queue.getBuildWindow().active).toBe(false);
+    } finally {
+      await external.release();
     }
   });
 });

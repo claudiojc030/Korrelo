@@ -1,8 +1,9 @@
-# Ferramentas de operação (somente leitura)
+# Ferramentas de operação
 
 | Ferramenta | Para que serve | Escreve? |
 |---|---|---|
 | `vps-capacity-audit.mjs` | Coleta CPU/RAM/PSI/disco/inodes/OOM/Docker e emite GO/NO-GO para (A) atualizar o Core e (B) ativar staging | Não. Só stdout |
+| `korrelo-profile-switch.cjs` | Troca exata de ambiente do PM2 (`extended`/`restore`/`blocked`), validando o ecosystem; nunca executa `pm2 save` | Sim, no PM2 |
 | `lib/capacity-evaluate.mjs` | Lógica pura dos gates (testável sem host) | Não |
 | `korrelo-sqlite-backup.mjs` | `path`, `verify`, `backup`, `restore` do SQLite; origem sempre read-only | Só no `--out`/`--to` |
 | `lib/sqlite-core.mjs` | Núcleo de backup online + verificação de integridade | Só no destino |
@@ -25,4 +26,6 @@ por automação sem supervisão.
 - `docs/ops/sqlite-backup-restore.md`
 - `docs/ops/rollout-core-update.md` (A)
 - `docs/ops/staging-activation.md` (B)
+- `docs/ops/extended-build-window.md`
+- `docs/ops/extended-build-window-validation.md`
 - `docs/ops/report-template.md`

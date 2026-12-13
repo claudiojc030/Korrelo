@@ -70,3 +70,10 @@ A telemetria registra `diagnosis`:
 - `none` / `unknown`
 
 O watchdog e os thresholds não foram alterados.
+
+## Ativação supervisionada do Ampliado
+
+A troca temporária para Extended exige a janela exclusiva de Build Only,
+`delete` + `start` exato no PM2 e retorno obrigatório ao Economy antes de
+liberar a fila. Procedimento completo em
+[`extended-build-window.md`](./extended-build-window.md).

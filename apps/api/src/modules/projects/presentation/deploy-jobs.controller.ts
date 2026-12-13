@@ -1,4 +1,4 @@
-import { Controller, ConflictException, Get, Inject, NotFoundException, Param, Post, Query } from "@nestjs/common";
+import { Body, Controller, ConflictException, Get, Inject, NotFoundException, Param, Post, Query } from "@nestjs/common";
 import { apiError } from "../../../infrastructure/api-error";
 import { DeployQueueService } from "../infrastructure/deploy-queue.service";
 import { CompatibilityDryRunService } from "../infrastructure/compatibility-dry-run.service";
@@ -48,6 +48,51 @@ export class DeployJobsController {
   @Get("stats")
   stats() {
     return this.deployQueue.getStats();
+  }
+
+  // ---------------------------------------------------------------------
+  // Janela exclusiva do Build Only (ativação Extended supervisionada).
+  // Todas as ações são explícitas, auditáveis e fail-closed.
+  // ---------------------------------------------------------------------
+
+  @Get("build-window")
+  buildWindow() {
+    return this.deployQueue.getBuildWindow();
+  }
+
+  @Post("build-window/arm")
+  async armBuildWindow(@Body() body: { projectId?: string; reason?: string }) {
+    const snapshot = await this.deployQueue.armBuildWindow(
+      body?.projectId ?? "",
+      body?.reason?.trim() || "profile-switch-extended",
+    );
+    return { ok: true, ...snapshot };
+  }
+
+  @Post("build-window/authorize")
+  async authorizeBuildWindow(@Body() body: { jobId?: string }) {
+    const snapshot = await this.deployQueue.authorizeBuildWindow(body?.jobId ?? "");
+    return { ok: true, ...snapshot };
+  }
+
+  @Post("build-window/ready")
+  async readyBuildWindow() {
+    const snapshot = await this.deployQueue.readyBuildWindow();
+    return { ok: true, ...snapshot };
+  }
+
+  @Post("build-window/abandon")
+  async abandonBuildWindow(@Body() body?: { reason?: string }) {
+    const snapshot = this.deployQueue.abandonBuildWindow(
+      body?.reason?.trim() || "operator-abandoned",
+    );
+    return { ok: true, ...snapshot };
+  }
+
+  @Post("build-window/release")
+  async releaseBuildWindow() {
+    const snapshot = await this.deployQueue.releaseBuildWindow();
+    return { ok: true, released: true, previousState: snapshot.state };
   }
 
   /**

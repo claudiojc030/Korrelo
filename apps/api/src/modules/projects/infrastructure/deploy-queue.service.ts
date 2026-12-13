@@ -11,6 +11,8 @@ import type { AdaptiveMemoryResult } from "../domain/adaptive-memory";
 import { WorkerLock } from "./worker-lock";
 import { ResourcePreflightService } from "./resource-preflight.service";
 import { readBuildMemoryRequirementMb } from "./isolated-buildkit-builder";
+import { BuildExclusiveWindow, type BuildExclusiveSnapshot } from "./build-exclusive-window";
+import { resolveBuildProfile } from "../domain/build-profile";
 import { DeployProjectUseCase } from "../application/deploy-project.use-case";
 import {
   isSequentialBuildEnabledForProject,
@@ -181,6 +183,7 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
   private timer: NodeJS.Timeout | null = null;
   private working = false;
   private draining = false;
+  private readonly buildWindow = new BuildExclusiveWindow();
 
   private lastBuildDurationMs: number | null = null;
   private lastDeployDurationMs: number | null = null;
@@ -197,7 +200,35 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
   async onModuleInit(): Promise<void> {
     await this.pausePreExistingJobs();
     await this.recoverInterruptedJobs();
+    this.recoverBuildWindowOnStartup();
     this.start();
+  }
+
+  /**
+   * Restart do Core durante a janela exclusiva: se o operador já tinha
+   * liberado a execução (ready/running), a liberação é INVALIDADA. O job
+   * não roda sozinho após o boot; a janela vai para recovery_required e a
+   * fila continua bloqueada até restauração e release explícitos.
+   */
+  private recoverBuildWindowOnStartup(): void {
+    if (!this.buildWindow.isActive()) return;
+    if (!this.buildWindow.snapshot()) {
+      this.logger.error(
+        "[deploy] janela exclusiva de Build Only ilegível; fila permanece BLOQUEADA até recuperação administrativa.",
+      );
+      return;
+    }
+    try {
+      if (this.buildWindow.forceRecoveryAfterRestart()) {
+        this.logger.warn(
+          "[deploy] janela exclusiva estava ready/running no restart; execução invalidada e fila mantida bloqueada.",
+        );
+      }
+    } catch (error) {
+      this.logger.error(
+        `[deploy] falha ao invalidar janela exclusiva no startup: ${(error as Error).message}`,
+      );
+    }
   }
 
   /**
@@ -356,6 +387,63 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
   }
 
   private async enqueueSerial(params: EnqueueParams): Promise<EnqueueResult> {
+    if (!this.buildWindow.isActive()) return this.enqueueSerialInner(params);
+
+    // Fail-closed: arquivo ilegível mantém a fila bloqueada.
+    const window = this.buildWindow.snapshot();
+    if (!window) {
+      throw new ConflictException(
+        "Janela exclusiva de Build Only ilegível; fila bloqueada até recuperação administrativa.",
+      );
+    }
+    if (params.trigger !== "build") {
+      throw new ConflictException(
+        "Janela exclusiva de Build Only ativa: apenas o Build Only autorizado pode ser enfileirado. " +
+          "Nenhum outro deploy foi aceito.",
+      );
+    }
+    if (window.allowedProjectId !== params.projectId) {
+      throw new ConflictException(
+        "Janela exclusiva de Build Only ativa para outro projeto; este pedido foi recusado.",
+      );
+    }
+    if (window.state !== "armed") {
+      throw new ConflictException(
+        `Janela exclusiva já possui um Build Only (estado=${window.state}); ` +
+          "nenhum outro job pode ser enfileirado até o release.",
+      );
+    }
+
+    this.buildWindow.reserve(params.projectId);
+    let createdJobId: string | null = null;
+    try {
+      const result = await this.enqueueSerialInner(params);
+      if (!result.created || result.job.trigger !== "build") {
+        throw new ConflictException(
+          "Janela exclusiva ativa: o pedido não criou um novo Build Only; reserva desfeita.",
+        );
+      }
+      createdJobId = result.job.id;
+      // Vincula o job à janela. A execução ainda exige autorização explícita
+      // pelo jobId e, depois, o ready do operador.
+      this.buildWindow.bindJob(result.job.id);
+      return result;
+    } catch (error) {
+      // Se NENHUM job foi criado, volta para "armed" com segurança. Se o job
+      // existe mas o vínculo falhou, mantém "reserved" (fail-closed): a fila
+      // continua bloqueada e o operador precisa cancelar o job órfão.
+      if (!createdJobId) {
+        try {
+          this.buildWindow.revertReservation();
+        } catch {
+          /* fail-closed: se não puder voltar para armed, a fila continua bloqueada */
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async enqueueSerialInner(params: EnqueueParams): Promise<EnqueueResult> {
     // ESTADO INDETERMINADO: nenhum deploy (auto, webhook ou manual) do MESMO
     // projeto pode começar até reconciliação segura. Outros projetos seguem.
     const project = await this.projectRepository.findById(params.projectId);
@@ -501,6 +589,11 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
 
   /** Reexecuta um job interrompido/falho (retry controlado pela UI). */
   async retry(jobId: string): Promise<EnqueueResult | null> {
+    if (this.buildWindow.isActive()) {
+      throw new ConflictException(
+        "Janela exclusiva de Build Only ativa: retry bloqueado até o release após restaurar Economy.",
+      );
+    }
     if (this.retryingJobIds.has(jobId)) {
       const current = await this.jobRepository.findById(jobId);
       return current ? { job: current, created: false } : null;
@@ -549,6 +642,219 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
 
   async findRecent(limit = 20): Promise<DeployJob[]> {
     return this.jobRepository.findRecent(limit);
+  }
+
+  // ---------------------------------------------------------------------
+  // JANELA EXCLUSIVA DE BUILD ONLY (administrativa e auditável).
+  // ---------------------------------------------------------------------
+
+  getBuildWindow(): { active: boolean; snapshot: BuildExclusiveSnapshot | null } {
+    return { active: this.buildWindow.isActive(), snapshot: this.buildWindow.snapshot() };
+  }
+
+  /** Arma a janela. Nenhum job roda até authorize + ready explícitos. */
+  async armBuildWindow(projectId: string, reason = "profile-switch-extended"): Promise<BuildExclusiveSnapshot> {
+    if (!projectId?.trim()) {
+      throw new ConflictException("projectId é obrigatório para armar a janela exclusiva.");
+    }
+    const project = await this.projectRepository.findById(projectId);
+    if (!project) {
+      throw new ConflictException(`Projeto ${projectId} não encontrado.`);
+    }
+    // A MESMA trava do worker garante que nenhum job está no intervalo entre
+    // a checagem da fila e a criação do arquivo da janela. `working` cobre o
+    // caso do próprio processo (o lock é reentrante por instância).
+    if (this.working || this.lock.isHeldByMe()) {
+      throw new ConflictException(
+        "A fila está processando um job; a janela exclusiva só pode ser armada com o worker parado.",
+      );
+    }
+    const acquired = await this.lock.acquire();
+    if (!acquired) {
+      throw new ConflictException(
+        "A fila está processando um job; a janela exclusiva só pode ser armada com o worker parado.",
+      );
+    }
+    try {
+      const running = await this.jobRepository.countByStatus("running");
+      if (running > 0) {
+        throw new ConflictException(
+          "Existe deploy em execução; a janela exclusiva só pode ser armada com a fila parada.",
+        );
+      }
+      try {
+        this.buildWindow.arm(projectId, reason);
+      } catch (error) {
+        throw new ConflictException((error as Error).message);
+      }
+    } finally {
+      await this.lock.release();
+    }
+    this.logger.warn(
+      `[deploy] janela exclusiva ARMADA para o projeto ${projectId}; fila global bloqueada até release.`,
+    );
+    return this.buildWindow.snapshot() as BuildExclusiveSnapshot;
+  }
+
+  /** Aprova o Build Only reservado. A autorização é vinculada ao jobId. */
+  async authorizeBuildWindow(jobId: string): Promise<BuildExclusiveSnapshot> {
+    const window = this.requireWindow();
+    if (window.state !== "reserved") {
+      throw new ConflictException(
+        `Janela não está reservada (estado=${window.state}); autorização recusada.`,
+      );
+    }
+    const job = await this.jobRepository.findById(jobId);
+    if (!job) {
+      throw new ConflictException(`Job ${jobId} não encontrado; autorização recusada.`);
+    }
+    if (job.projectId !== window.allowedProjectId) {
+      throw new ConflictException("O job não pertence ao projeto autorizado pela janela.");
+    }
+    if (job.trigger !== "build") {
+      throw new ConflictException("Somente um Build Only pode ser autorizado nesta janela.");
+    }
+    if (job.status !== "queued") {
+      throw new ConflictException(
+        `Job ${jobId} está com status ${job.status}; somente um job na fila pode ser autorizado.`,
+      );
+    }
+    try {
+      this.buildWindow.authorize(jobId);
+    } catch (error) {
+      throw new ConflictException((error as Error).message);
+    }
+    this.logger.warn(`[deploy] Build Only ${jobId} AUTORIZADO na janela exclusiva.`);
+    return this.buildWindow.snapshot() as BuildExclusiveSnapshot;
+  }
+
+  /** Libera a execução do job autorizado, após validar o perfil Extended real. */
+  async readyBuildWindow(): Promise<BuildExclusiveSnapshot> {
+    const window = this.requireWindow();
+    if (window.state !== "authorized" || !window.authorizedJobId) {
+      throw new ConflictException(
+        `Janela não está autorizada (estado=${window.state}); ready recusado.`,
+      );
+    }
+    const job = await this.jobRepository.findById(window.authorizedJobId);
+    if (!job || job.status !== "queued") {
+      throw new ConflictException(
+        `O Build Only autorizado não está mais na fila (status=${job?.status ?? "ausente"}).`,
+      );
+    }
+    this.assertBuildProfile("extended");
+    // A autorização/ready é a ação explícita equivalente ao "resume": o job
+    // deixa de ser tratado como pausado pelo startup e começa com janela de
+    // recursos nova.
+    this.pausedJobIds.delete(window.authorizedJobId);
+    this.resourceWaitUntil.delete(window.authorizedJobId);
+    this.resourceAttempts.delete(window.authorizedJobId);
+    try {
+      this.buildWindow.markReady();
+    } catch (error) {
+      throw new ConflictException((error as Error).message);
+    }
+    this.logger.warn(
+      `[deploy] janela exclusiva LIBERADA para o job ${window.authorizedJobId}.`,
+    );
+    this.kick();
+    return this.buildWindow.snapshot() as BuildExclusiveSnapshot;
+  }
+
+  /** Desiste da execução antes do término (mantém a fila bloqueada). */
+  abandonBuildWindow(reason = "operator-abandoned"): BuildExclusiveSnapshot {
+    const window = this.requireWindow();
+    if (window.state !== "recovery_required") {
+      try {
+        this.buildWindow.abandon(reason);
+      } catch (error) {
+        throw new ConflictException((error as Error).message);
+      }
+      this.logger.warn(`[deploy] janela exclusiva ABANDONADA (${reason}); fila continua bloqueada.`);
+    }
+    return this.buildWindow.snapshot() as BuildExclusiveSnapshot;
+  }
+
+  /**
+   * Remove a trava e devolve a fila ao normal. Exige, no processo REAL:
+   * perfil Economy 1024 MB / 60% CPU, admissão liberada, nenhum job running
+   * e o Build Only autorizado fora de queued/running.
+   */
+  async releaseBuildWindow(): Promise<BuildExclusiveSnapshot> {
+    const window = this.requireWindow();
+    if (window.state !== "recovery_required") {
+      throw new ConflictException(
+        `Release recusado: estado=${window.state}; esperado recovery_required.`,
+      );
+    }
+    if (window.authorizedJobId) {
+      const job = await this.jobRepository.findById(window.authorizedJobId);
+      if (job && (job.status === "queued" || job.status === "running")) {
+        throw new ConflictException(
+          `O Build Only autorizado ainda está ${job.status}; cancele/aguarde antes do release.`,
+        );
+      }
+    }
+    const running = await this.jobRepository.countByStatus("running");
+    if (running > 0) {
+      throw new ConflictException(
+        "Há deploy em execução; a fila não pode ser liberada antes do término.",
+      );
+    }
+    this.assertBuildProfile("economy");
+    if (buildAdmissionDisabled()) {
+      throw new ConflictException(
+        "KORRELO_BUILD_ADMISSION_DISABLED ainda bloqueia a admissão; release recusado.",
+      );
+    }
+    try {
+      this.buildWindow.releaseAfterRecovery();
+    } catch (error) {
+      throw new ConflictException((error as Error).message);
+    }
+    this.logger.warn("[deploy] janela exclusiva REMOVIDA: fila global liberada no perfil Economy.");
+    this.kick();
+    return window;
+  }
+
+  private requireWindow(): BuildExclusiveSnapshot {
+    if (!this.buildWindow.isActive()) {
+      throw new ConflictException("Não existe janela exclusiva de Build Only ativa.");
+    }
+    const window = this.buildWindow.snapshot();
+    if (!window) {
+      throw new ConflictException(
+        "Janela exclusiva ilegível; recuperação administrativa necessária.",
+      );
+    }
+    return window;
+  }
+
+  private assertBuildProfile(expected: "economy" | "extended"): void {
+    let profile: ReturnType<typeof resolveBuildProfile>;
+    try {
+      profile = resolveBuildProfile();
+    } catch (error) {
+      throw new ConflictException(
+        `Perfil de build inválido no processo: ${(error as Error).message}`,
+      );
+    }
+    if (profile.name !== expected) {
+      throw new ConflictException(
+        `Perfil de build atual é ${profile.name}; esperado ${expected}. ` +
+          "A ação foi recusada e a fila permanece bloqueada.",
+      );
+    }
+    if (expected === "economy" && profile.memoryMb !== 1024) {
+      throw new ConflictException(
+        `Economy exige 1024 MB, mas o processo está com ${profile.memoryMb} MB.`,
+      );
+    }
+    if (profile.cpuPercent !== 60) {
+      throw new ConflictException(
+        `CPU do build deve ser 60%, mas o processo está com ${profile.cpuPercent}%.`,
+      );
+    }
   }
 
   /**
@@ -634,6 +940,11 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
 
   /** Retoma (libera) um job pausado. Ação explícita do administrador. */
   async resume(jobId: string): Promise<EnqueueResult | null> {
+    if (this.buildWindow.isActive()) {
+      throw new ConflictException(
+        "Janela exclusiva de Build Only ativa: resume bloqueado até o release.",
+      );
+    }
     const job = await this.jobRepository.findById(jobId);
     if (!job) return null;
     this.pausedJobIds.delete(jobId);
@@ -730,22 +1041,51 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
       if (!acquired) return;
 
       try {
-        // Fairness: um job aguardando recursos (backoff) NÃO bloqueia os
-        // outros projetos da fila. Antes, o job mais antigo em espera era
-        // devolvido pelo findNextQueued e o worker retornava sem olhar os
-        // demais (head-of-line blocking).
-        const job = await this.jobRepository.findNextQueued([
-          ...this.pausedJobIds,
-          ...this.waitingJobIds(),
-        ]);
-        if (!job) return;
+        // Janela exclusiva de Build Only: só o job autorizado e marcado como
+        // ready pode iniciar. Qualquer outro estado bloqueia a fila inteira.
+        const windowActive = this.buildWindow.isActive();
+        const windowState = windowActive ? this.buildWindow.snapshot() : null;
+        if (windowActive && (!windowState || windowState.state !== "ready")) return;
+        const authorizedJobId = windowState?.authorizedJobId ?? null;
+
+        let job: DeployJob | null;
+        if (windowState) {
+          // Busca DIRETA pelo job autorizado: ele pode não ser o mais antigo
+          // da fila e não pode ser "herdado" por outro job.
+          if (!authorizedJobId) return;
+          job = await this.jobRepository.findById(authorizedJobId);
+          if (!job || job.status !== "queued") return;
+        } else {
+          // Fairness: um job aguardando recursos (backoff) NÃO bloqueia os
+          // outros projetos da fila. Antes, o job mais antigo em espera era
+          // devolvido pelo findNextQueued e o worker retornava sem olhar os
+          // demais (head-of-line blocking).
+          job = await this.jobRepository.findNextQueued([
+            ...this.pausedJobIds,
+            ...this.waitingJobIds(),
+          ]);
+          if (!job) return;
+        }
 
         const waitUntil = this.resourceWaitUntil.get(job.id);
         if (waitUntil && waitUntil > Date.now()) {
           return;
         }
 
-        await this.runJob(job);
+        if (windowState) this.buildWindow.markRunning(job.id);
+        try {
+          await this.runJob(job);
+        } finally {
+          if (windowState) {
+            try {
+              this.buildWindow.markRecovery(job.id);
+            } catch (error) {
+              this.logger.error(
+                `[deploy] falha ao registrar recovery da janela exclusiva: ${(error as Error).message}`,
+              );
+            }
+          }
+        }
       } finally {
         await this.lock.release();
       }
