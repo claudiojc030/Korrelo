@@ -4,8 +4,11 @@ import { TerminalGateway } from "./terminal.gateway";
 import { SystemTerminalGateway } from "./system-terminal.gateway";
 import { HostShellSessionFactory } from "../infrastructure/host-shell-session";
 import { SHELL_SESSION_FACTORY, type ShellSession } from "../domain/shell-session";
+import { TerminalAuthService } from "../application/terminal-auth.service";
 import { PROJECT_REPOSITORY } from "../../projects/domain/project.repository";
 import { TOKEN_SERVICE } from "../../auth/domain/token-service";
+import { SESSION_REPOSITORY } from "../../auth/domain/session.repository";
+import { SessionRevocationNotifier } from "../../auth/application/session-revocation.notifier";
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { io } = require("socket.io-client");
@@ -13,7 +16,7 @@ const { io } = require("socket.io-client");
 type FakeSession = ShellSession & {
   write: jest.Mock;
   resize: jest.Mock;
-  kill: jest.Mock;
+  terminate: jest.Mock;
   emitData: (data: string) => void;
   emitExit: (code: number | null) => void;
   emitError: (message: string) => void;
@@ -23,10 +26,10 @@ function makeSession(): FakeSession {
   let dataCb: ((data: string) => void) | null = null;
   let exitCb: ((code: number | null) => void) | null = null;
   let errorCb: ((message: string) => void) | null = null;
-  const session: FakeSession = {
+  return {
     write: jest.fn(),
     resize: jest.fn(),
-    kill: jest.fn(),
+    terminate: jest.fn().mockResolvedValue(undefined),
     onData: jest.fn((cb: (data: string) => void) => {
       dataCb = cb;
     }),
@@ -40,7 +43,6 @@ function makeSession(): FakeSession {
     emitExit: (code: number | null) => exitCb?.(code),
     emitError: (message: string) => errorCb?.(message),
   };
-  return session;
 }
 
 function waitForEvent<T = unknown>(emitter: any, event: string, timeoutMs = 5000): Promise<T> {
@@ -69,24 +71,51 @@ async function waitConnect(socket: any): Promise<void> {
   if (!socket.connected) await waitForEvent(socket, "connect");
 }
 
-describe("Socket.IO / terminais (handshake, transporte e sessão)", () => {
+describe("Socket.IO / terminais (sessão, isolamento e encerramento)", () => {
+  const previousCheckMs = process.env.KORRELO_TERMINAL_SESSION_CHECK_MS;
   let app: INestApplication;
   let port: number;
-  let projectSession: FakeSession;
-  let hostSession: FakeSession;
   let projectFactory: { spawn: jest.Mock };
   let hostFactory: { spawn: jest.Mock };
+  let notifier: SessionRevocationNotifier;
+  let activeSessions: Set<string>;
+  let sessionDbFails: boolean;
+  let validTokens: Map<string, { sub: string; username: string; sid: string; jti: string }>;
+  let spawnedProjectSessions: FakeSession[];
+  let spawnedHostSessions: FakeSession[];
 
   beforeAll(async () => {
-    projectSession = makeSession();
-    hostSession = makeSession();
-    projectFactory = { spawn: jest.fn(() => projectSession) };
-    hostFactory = { spawn: jest.fn(() => hostSession) };
+    process.env.KORRELO_TERMINAL_SESSION_CHECK_MS = "50";
+    activeSessions = new Set(["s1", "s2"]);
+    sessionDbFails = false;
+    validTokens = new Map([
+      ["valid-token", { sub: "admin", username: "admin", sid: "s1", jti: "j1" }],
+      ["token-s2", { sub: "admin", username: "admin", sid: "s2", jti: "j2" }],
+      ["no-sid", { sub: "admin", username: "admin", sid: "", jti: "j3" }],
+    ]);
+    spawnedProjectSessions = [];
+    spawnedHostSessions = [];
+    projectFactory = {
+      spawn: jest.fn(() => {
+        const session = makeSession();
+        spawnedProjectSessions.push(session);
+        return session;
+      }),
+    };
+    hostFactory = {
+      spawn: jest.fn(() => {
+        const session = makeSession();
+        spawnedHostSessions.push(session);
+        return session;
+      }),
+    };
 
     const moduleRef = await Test.createTestingModule({
       providers: [
         TerminalGateway,
         SystemTerminalGateway,
+        TerminalAuthService,
+        SessionRevocationNotifier,
         {
           provide: PROJECT_REPOSITORY,
           useValue: {
@@ -102,7 +131,16 @@ describe("Socket.IO / terminais (handshake, transporte e sessão)", () => {
         {
           provide: TOKEN_SERVICE,
           useValue: {
-            verify: (token: string) => (token === "valid-token" ? { sub: "admin" } : null),
+            verify: (token: string) => validTokens.get(token) ?? null,
+          },
+        },
+        {
+          provide: SESSION_REPOSITORY,
+          useValue: {
+            isActive: jest.fn(async (sid: string, userId: string) => {
+              if (sessionDbFails) throw new Error("sqlite indisponível");
+              return userId === "admin" && activeSessions.has(sid);
+            }),
           },
         },
       ],
@@ -110,12 +148,24 @@ describe("Socket.IO / terminais (handshake, transporte e sessão)", () => {
 
     app = moduleRef.createNestApplication();
     await app.listen(0, "127.0.0.1");
+    notifier = moduleRef.get(SessionRevocationNotifier);
     const address = app.getHttpServer().address();
     port = typeof address === "object" && address ? address.port : 0;
   });
 
   afterAll(async () => {
     await app.close();
+    if (previousCheckMs === undefined) delete process.env.KORRELO_TERMINAL_SESSION_CHECK_MS;
+    else process.env.KORRELO_TERMINAL_SESSION_CHECK_MS = previousCheckMs;
+  });
+
+  beforeEach(() => {
+    activeSessions = new Set(["s1", "s2"]);
+    sessionDbFails = false;
+    spawnedProjectSessions = [];
+    spawnedHostSessions = [];
+    projectFactory.spawn.mockClear();
+    hostFactory.spawn.mockClear();
   });
 
   function connect(
@@ -130,24 +180,43 @@ describe("Socket.IO / terminais (handshake, transporte e sessão)", () => {
     });
   }
 
-  it("rejeita handshake sem autenticação em /terminal e /system-terminal", async () => {
-    for (const namespace of ["/terminal", "/system-terminal"]) {
-      const socket = connect(namespace, { transports: ["websocket"] });
-      const outcome = await new Promise<{ error: string | null; disconnected: boolean }>((resolve, reject) => {
-        let error: string | null = null;
-        const timer = setTimeout(() => reject(new Error(`timeout ${namespace}`)), 5000);
-        socket.on("error", (message: string) => {
-          error = message;
-        });
-        socket.on("disconnect", () => {
-          clearTimeout(timer);
-          resolve({ error, disconnected: true });
-        });
+  async function waitRejected(socket: any): Promise<{ error: string | null; disconnected: boolean }> {
+    return new Promise((resolve, reject) => {
+      let error: string | null = null;
+      const timer = setTimeout(() => reject(new Error("timeout aguardando rejeição")), 5000);
+      socket.on("error", (message: string) => {
+        error = message;
       });
-      expect(outcome.error).toContain("Não autenticado");
-      expect(outcome.disconnected).toBe(true);
-      socket.close();
+      socket.on("disconnect", () => {
+        clearTimeout(timer);
+        resolve({ error, disconnected: true });
+      });
+    });
+  }
+
+  it("rejeita handshake sem autenticação, token inválido, token sem sid e sessão inativa", async () => {
+    for (const namespace of ["/terminal", "/system-terminal"]) {
+      for (const cookie of [undefined, "invalido", "no-sid"]) {
+        const socket = connect(namespace, { cookie, transports: ["websocket"] });
+        const outcome = await waitRejected(socket);
+        expect(outcome.error).toContain("Não autenticado");
+        expect(outcome.disconnected).toBe(true);
+        socket.close();
+      }
     }
+    activeSessions.delete("s1");
+    const inactive = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    const outcome = await waitRejected(inactive);
+    expect(outcome.error).toContain("Não autenticado");
+    inactive.close();
+  });
+
+  it("falha fechado no handshake quando o SQLite de sessões falha", async () => {
+    sessionDbFails = true;
+    const socket = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    const outcome = await waitRejected(socket);
+    expect(outcome.error).toContain("Não autenticado");
+    socket.close();
   });
 
   it("aceita handshake autenticado por polling e por WebSocket", async () => {
@@ -179,61 +248,154 @@ describe("Socket.IO / terminais (handshake, transporte e sessão)", () => {
     socket.close();
   });
 
-  it("terminal de projeto: start, output, input, resize, exit e disconnect", async () => {
-    projectFactory.spawn.mockClear();
-    projectSession = makeSession();
-    projectFactory.spawn.mockReturnValue(projectSession);
-
+  it("terminal de projeto: start, output, input, resize, exit e encerramento", async () => {
     const socket = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
     await waitConnect(socket);
     socket.emit("start", { projectId: "p1" });
     await waitUntil(() => projectFactory.spawn.mock.calls.length === 1);
     expect(projectFactory.spawn).toHaveBeenCalledWith("container-p1");
+    const session = spawnedProjectSessions[0];
 
     const outputPromise = waitForEvent<string>(socket, "output");
-    projectSession.emitData("prompt$ ");
+    session.emitData("prompt$ ");
     expect(await outputPromise).toBe("prompt$ ");
 
     socket.emit("input", "ls\r");
-    await waitUntil(() => projectSession.write.mock.calls.length === 1);
-    expect(projectSession.write).toHaveBeenCalledWith("ls\r");
+    await waitUntil(() => session.write.mock.calls.length === 1);
+    expect(session.write).toHaveBeenCalledWith("ls\r");
 
     socket.emit("resize", { cols: 120, rows: 40 });
-    await waitUntil(() => projectSession.resize.mock.calls.length === 1);
-    expect(projectSession.resize).toHaveBeenCalledWith(120, 40);
+    await waitUntil(() => session.resize.mock.calls.length === 1);
+    expect(session.resize).toHaveBeenCalledWith(120, 40);
 
     const exitPromise = waitForEvent<number | null>(socket, "exit");
     const disconnectPromise = waitForEvent(socket, "disconnect");
-    projectSession.emitExit(0);
+    session.emitExit(0);
     expect(await exitPromise).toBe(0);
     await disconnectPromise;
+    await waitUntil(() => session.terminate.mock.calls.length >= 1);
     socket.close();
   });
 
-  it("terminal do host: start, input, resize, saída e kill no disconnect", async () => {
-    hostFactory.spawn.mockClear();
-    hostSession = makeSession();
-    hostFactory.spawn.mockReturnValue(hostSession);
-
+  it("terminal do host: start, input, resize, saída e encerramento idempotente no disconnect", async () => {
     const socket = connect("/system-terminal", { cookie: "valid-token", transports: ["websocket"] });
     await waitConnect(socket);
     socket.emit("start");
     await waitUntil(() => hostFactory.spawn.mock.calls.length === 1);
+    const session = spawnedHostSessions[0];
 
     const outputPromise = waitForEvent<string>(socket, "output");
-    hostSession.emitData("host$ ");
+    session.emitData("host$ ");
     expect(await outputPromise).toBe("host$ ");
 
     socket.emit("input", "whoami\r");
-    await waitUntil(() => hostSession.write.mock.calls.length === 1);
-    expect(hostSession.write).toHaveBeenCalledWith("whoami\r");
+    await waitUntil(() => session.write.mock.calls.length === 1);
+    expect(session.write).toHaveBeenCalledWith("whoami\r");
 
     socket.emit("resize", { cols: 100, rows: 30 });
-    await waitUntil(() => hostSession.resize.mock.calls.length === 1);
-    expect(hostSession.resize).toHaveBeenCalledWith(100, 30);
+    await waitUntil(() => session.resize.mock.calls.length === 1);
+    expect(session.resize).toHaveBeenCalledWith(100, 30);
 
     socket.disconnect();
-    await waitUntil(() => hostSession.kill.mock.calls.length === 1);
+    await waitUntil(() => session.terminate.mock.calls.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(session.terminate).toHaveBeenCalledTimes(1);
+    socket.close();
+  });
+
+  it("revalida antes de iniciar: sessão revogada não cria processo", async () => {
+    const socket = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    await waitConnect(socket);
+    activeSessions.delete("s1");
+    const rejected = waitRejected(socket);
+    socket.emit("start", { projectId: "p1" });
+    const outcome = await rejected;
+    expect(outcome.error).toContain("Sessão expirada ou revogada");
+    expect(projectFactory.spawn).not.toHaveBeenCalled();
+    socket.close();
+  });
+
+  it("verificação periódica encerra terminal quando sessão é revogada em outro processo", async () => {
+    const socket = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    await waitConnect(socket);
+    socket.emit("start", { projectId: "p1" });
+    await waitUntil(() => projectFactory.spawn.mock.calls.length === 1);
+    const session = spawnedProjectSessions[0];
+
+    // Simula revogação em OUTRO processo: o banco muda, sem notifier local.
+    activeSessions.delete("s1");
+    const outcome = await waitRejected(socket);
+    expect(outcome.error).toContain("Sessão expirada ou revogada");
+    await waitUntil(() => session.terminate.mock.calls.length >= 1);
+    socket.close();
+  });
+
+  it("falha de SQLite durante conexão aberta encerra o terminal (fail-closed)", async () => {
+    const socket = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    await waitConnect(socket);
+    socket.emit("start", { projectId: "p1" });
+    await waitUntil(() => projectFactory.spawn.mock.calls.length === 1);
+    const session = spawnedProjectSessions[0];
+
+    sessionDbFails = true;
+    const outcome = await waitRejected(socket);
+    expect(outcome.error).toContain("Sessão expirada ou revogada");
+    await waitUntil(() => session.terminate.mock.calls.length >= 1);
+    socket.close();
+  });
+
+  it("múltiplos sockets por sessão são encerrados juntos; sessão independente continua", async () => {
+    const first = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    const second = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    const other = connect("/terminal", { cookie: "token-s2", transports: ["websocket"] });
+    await Promise.all([waitConnect(first), waitConnect(second), waitConnect(other)]);
+
+    first.emit("start", { projectId: "p1" });
+    second.emit("start", { projectId: "p1" });
+    await waitUntil(() => projectFactory.spawn.mock.calls.length === 2);
+    const shells = spawnedProjectSessions.slice(0, 2);
+
+    const firstRejected = waitRejected(first);
+    const secondRejected = waitRejected(second);
+    notifier.notify("s1");
+    const [r1, r2] = await Promise.all([firstRejected, secondRejected]);
+    expect(r1.error).toContain("Sessão expirada ou revogada");
+    expect(r2.error).toContain("Sessão expirada ou revogada");
+    await waitUntil(() => shells.every((s) => s.terminate.mock.calls.length >= 1));
+
+    expect(other.connected).toBe(true);
+    const otherRejected = waitRejected(other);
+    notifier.notify("s2");
+    expect((await otherRejected).error).toContain("Sessão expirada ou revogada");
+
+    first.close();
+    second.close();
+    other.close();
+  });
+
+  it("expiração normal do access token não encerra terminal aberto; reconexão sem token válido é recusada", async () => {
+    const socket = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    await waitConnect(socket);
+    socket.emit("start", { projectId: "p1" });
+    await waitUntil(() => projectFactory.spawn.mock.calls.length === 1);
+    const session = spawnedProjectSessions[0];
+
+    const saved = validTokens.get("valid-token");
+    validTokens.delete("valid-token");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    expect(socket.connected).toBe(true);
+    socket.emit("input", "echo ok\r");
+    await waitUntil(() => session.write.mock.calls.length === 1);
+    expect(session.write).toHaveBeenCalledWith("echo ok\r");
+
+    // Reconexão com o token expirado é recusada no handshake.
+    const reconnect = connect("/terminal", { cookie: "valid-token", transports: ["websocket"] });
+    const rejected = await waitRejected(reconnect);
+    expect(rejected.error).toContain("Não autenticado");
+    reconnect.close();
+
+    if (saved) validTokens.set("valid-token", saved);
     socket.close();
   });
 });

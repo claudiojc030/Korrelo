@@ -4,6 +4,10 @@ import { useEffect, useRef } from "react";
 import "@xterm/xterm/css/xterm.css";
 import { useTranslation } from "../../../lib/i18n/locale-provider";
 import { SOCKET_URL } from "../../../lib/api-client";
+import {
+  isTerminalAuthErrorMessage,
+  refreshTerminalAccessToken,
+} from "../../../lib/terminal-auth-refresh";
 
 export function SystemTerminalClient() {
   const { t } = useTranslation();
@@ -15,6 +19,17 @@ export function SystemTerminalClient() {
     let socket: import("socket.io-client").Socket | undefined;
     let fitAddon: import("@xterm/addon-fit").FitAddon | undefined;
     let handleResize: (() => void) | undefined;
+    let refreshing = false;
+
+    const refreshAndReconnect = async () => {
+      if (disposed || refreshing) return;
+      refreshing = true;
+      try {
+        if ((await refreshTerminalAccessToken()) && !disposed) socket?.connect();
+      } finally {
+        refreshing = false;
+      }
+    };
 
     (async () => {
       const [{ Terminal }, { FitAddon }, { io }] = await Promise.all([
@@ -53,13 +68,17 @@ export function SystemTerminalClient() {
         socket?.emit("resize", { cols: term!.cols, rows: term!.rows });
       });
       socket.on("output", (data: string) => term?.write(data));
-      socket.on("error", (message: string) => term?.write(`\r\n\x1b[31m${t.projectTerminal.connectionErrorPrefix} ${message}\x1b[0m\r\n`));
+      socket.on("error", (message: string) => {
+        term?.write(`\r\n\x1b[31m${t.projectTerminal.connectionErrorPrefix} ${message}\x1b[0m\r\n`);
+        if (isTerminalAuthErrorMessage(message)) void refreshAndReconnect();
+      });
       socket.on("exit", () => term?.write(`\r\n\x1b[33m${t.projectTerminal.sessionEnded}\x1b[0m\r\n`));
       // Sem isso, uma falha no handshake do WebSocket (API fora do ar, CORS,
       // timeout) deixava a tela preta e muda pra sempre - nenhum dos handlers
       // acima dispara se a conexão nem chega a ser estabelecida.
       socket.on("connect_error", (error: Error) => {
         term?.write(`\r\n\x1b[31m${t.projectTerminal.connectionErrorPrefix} ${error.message}\x1b[0m\r\n`);
+        if (isTerminalAuthErrorMessage(error?.message)) void refreshAndReconnect();
       });
 
       term.onData((data) => socket?.emit("input", data));

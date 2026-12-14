@@ -1,52 +1,22 @@
 import { Injectable } from "@nestjs/common";
 import * as pty from "node-pty";
 import type { ShellSession, ShellSessionFactory } from "../domain/shell-session";
+import { PtyShellSession } from "./pty-shell-session";
 
-class DockerExecShellSession implements ShellSession {
-  private proc: pty.IPty | null = null;
-  private spawnErrorMessage: string | null = null;
-
+class DockerExecShellSession extends PtyShellSession {
   constructor(containerName: string) {
-    // spawn com array de argumentos (não shell): containerName vem do banco
-    // (gerado por nós no deploy), nunca de input direto do cliente do
-    // WebSocket, e mesmo assim argumentos de array nunca passam por
-    // interpretação de shell. "-t" aloca um pty DENTRO do container também -
-    // sem ele o "sh" lá dentro não mostra prompt nem ecoa digitação.
+    let proc: pty.IPty | null = null;
+    let error: string | null = null;
     try {
-      this.proc = pty.spawn("docker", ["exec", "-it", containerName, "sh"], {
+      proc = pty.spawn("docker", ["exec", "-it", containerName, "sh"], {
         name: "xterm-256color",
         cols: 80,
         rows: 24,
       });
-    } catch (error) {
-      this.spawnErrorMessage = error instanceof Error ? error.message : String(error);
+    } catch (spawnError) {
+      error = spawnError instanceof Error ? spawnError.message : String(spawnError);
     }
-  }
-
-  write(data: string): void {
-    this.proc?.write(data);
-  }
-
-  resize(cols: number, rows: number): void {
-    this.proc?.resize(cols, rows);
-  }
-
-  onData(callback: (data: string) => void): void {
-    this.proc?.onData(callback);
-  }
-
-  onExit(callback: (code: number | null) => void): void {
-    this.proc?.onExit(({ exitCode }) => callback(exitCode));
-  }
-
-  onError(callback: (message: string) => void): void {
-    if (this.spawnErrorMessage) {
-      queueMicrotask(() => callback(this.spawnErrorMessage!));
-    }
-  }
-
-  kill(): void {
-    this.proc?.kill();
+    super(proc, error, `docker-exec:${containerName.slice(0, 32)}`);
   }
 }
 

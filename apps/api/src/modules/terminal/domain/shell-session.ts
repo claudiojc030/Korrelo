@@ -9,7 +9,8 @@ export interface ShellSession {
   // negada etc). Sem tratar isso, o Node derruba o processo INTEIRO da API
   // com uma exceção não tratada, não só essa sessão.
   onError(callback: (message: string) => void): void;
-  kill(): void;
+  /** Encerramento idempotente, com timeout/escalonamento e limpeza de listeners. */
+  terminate(): Promise<void>;
 }
 
 export interface ShellSessionFactory {
