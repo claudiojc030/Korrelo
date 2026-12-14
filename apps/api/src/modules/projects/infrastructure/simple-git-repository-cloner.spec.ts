@@ -140,7 +140,6 @@ describe("SimpleGitRepositoryCloner.prepareCommit", () => {
 describe("SimpleGitRepositoryCloner - operações e proteções v4", () => {
   let repoDir: string;
   let workDir: string;
-  let headMain: string;
 
   function git(args: string[], cwd: string): string {
     return execFileSync("git", args, { cwd, encoding: "utf-8" }).trim();
@@ -155,7 +154,6 @@ describe("SimpleGitRepositoryCloner - operações e proteções v4", () => {
     fs.writeFileSync(path.join(repoDir, "app.js"), "console.log('v1');\n");
     git(["add", "."], repoDir);
     git(["commit", "-m", "commit inicial"], repoDir);
-    headMain = git(["rev-parse", "HEAD"], repoDir);
     git(["checkout", "-b", "develop"], repoDir);
     fs.writeFileSync(path.join(repoDir, "app.js"), "console.log('develop');\n");
     git(["add", "."], repoDir);
