@@ -9,8 +9,6 @@
  *   node rollout.cjs --apply                    # rollout de verdade
  *   node rollout.cjs --repo-root <path>         # dry-run REAL no checkout alvo
  *   node rollout.cjs --repo-root <path> --apply # rollout de verdade no alvo
- *   node rollout.cjs --repo-root <path> --artifact <dir> --commit <sha> [--apply]
- *                                              # release por artefato Linux
  *
  * Modos:
  *  - --plan: imprime o plano. NÃO fala com Docker nem com o banco.
@@ -19,8 +17,6 @@
  *    escreve NADA (sem lock, sem drain, sem backup, sem arquivo de status).
  *  - --apply: o rollout de verdade (com backup, migration, build e restart
  *    do Core).
- *  - --artifact + --commit: instala um artefato Linux já compilado, sem npm
- *    ci, build ou migration. Sem --apply, é dry-run e não escreve nada.
  *
  * EXECUTOR vs ALVO:
  *  - executorRoot   = onde está este código (worktree do operador).
@@ -45,7 +41,6 @@ const {
   inspectTargetRepo,
 } = require("./lib/rollout.cjs");
 const { parseArgs, USAGE } = require("./lib/cli-args.cjs");
-const { executeArtifactUpdate } = require("./lib/artifact-update.cjs");
 const { applyMarker, parseMarker, sanitizeReason, updateJob } = require("./lib/self-update-job.cjs");
 
 const EXECUTOR_ROOT = path.resolve(__dirname, "..", "..", "..", "..");
@@ -299,49 +294,13 @@ async function main() {
   console.log(`[rollout] executor: ${config.executorRoot}`);
   console.log(`[rollout] checkout alvo: ${config.targetRepoRoot} (branch=${target.branch ?? "detached"})`);
 
-  if (args.mode === "apply" && target.detached && !args.artifact) {
+  if (args.mode === "apply" && target.detached) {
     console.error(
       "[rollout] ERRO: o checkout alvo está em detached HEAD: o rollout do Core só roda em uma branch.",
     );
     console.error("[rollout] nada foi executado (sem lock, sem drain, sem backup).");
     failJob("o checkout alvo está em detached HEAD");
     process.exit(1);
-  }
-
-  // ------------------------------------------------------- modo artefato
-  if (args.artifact) {
-    const dryRun = args.mode !== "apply";
-    let result;
-    try {
-      result = await executeArtifactUpdate({
-        config,
-        artifactDir: args.artifact,
-        expectedCommit: args.commit,
-        run,
-        log: (line) => console.log(`[artifact] ${line}`),
-        dryRun,
-      });
-    } catch (error) {
-      result = { ok: false, reason: error instanceof Error ? error.message : String(error) };
-    }
-    if (!result.ok) {
-      console.error(`ARTIFACT UPDATE FALHOU: ${result.reason}`);
-      if (result.audit) {
-        console.error(JSON.stringify(result.audit, null, 2));
-        if (result.audit.drainWritten) {
-          console.error("[artifact] drain MANTIDO; fila bloqueada até recuperação explícita.");
-        }
-      }
-      process.exit(1);
-    }
-    if (dryRun) {
-      console.log("ARTIFACT DRY-RUN OK: artefato validado; nada foi instalado.");
-      console.log(JSON.stringify(result.plan, null, 2));
-      process.exit(0);
-    }
-    console.log("ARTIFACT UPDATE CONCLUÍDO.");
-    console.log(JSON.stringify(result.audit, null, 2));
-    process.exit(0);
   }
 
   // ------------------------------------------------------------------ --plan

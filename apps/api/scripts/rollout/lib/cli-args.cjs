@@ -21,9 +21,9 @@
  *                       vir pela env KORRELO_SELF_UPDATE_JOB_FILE.
  */
 
-const ALLOWED_FLAGS = ["--plan", "--apply", "--repo-root", "--job-file", "--artifact", "--commit"];
+const ALLOWED_FLAGS = ["--plan", "--apply", "--repo-root", "--job-file"];
 
-const USAGE = "uso: rollout.cjs [--plan | --apply] [--repo-root <path>] [--artifact <dir> --commit <sha>]";
+const USAGE = "uso: rollout.cjs [--plan | --apply] [--repo-root <path>]";
 
 /**
  * @param {string[]} argv argumentos (sem node/script)
@@ -95,46 +95,6 @@ function parseArgs(argv = []) {
       continue;
     }
 
-    if (arg === "--artifact") {
-      const value = argv[index + 1];
-      if (value === undefined || value === null || String(value).trim() === "") {
-        throw new Error("--artifact requer um diretório");
-      }
-      if (String(value).startsWith("--")) {
-        throw new Error("--artifact requer um diretório");
-      }
-      parsed.artifact = String(value);
-      index += 1;
-      continue;
-    }
-
-    if (arg.startsWith("--artifact=")) {
-      const value = arg.slice("--artifact=".length).trim();
-      if (!value) throw new Error("--artifact requer um diretório");
-      parsed.artifact = value;
-      continue;
-    }
-
-    if (arg === "--commit") {
-      const value = argv[index + 1];
-      if (value === undefined || value === null || String(value).trim() === "") {
-        throw new Error("--commit requer um SHA");
-      }
-      if (String(value).startsWith("--")) {
-        throw new Error("--commit requer um SHA");
-      }
-      parsed.commit = String(value);
-      index += 1;
-      continue;
-    }
-
-    if (arg.startsWith("--commit=")) {
-      const value = arg.slice("--commit=".length).trim();
-      if (!value) throw new Error("--commit requer um SHA");
-      parsed.commit = value;
-      continue;
-    }
-
     throw new Error(
       `argumento inválido: ${arg}. Argumentos aceitos: ${ALLOWED_FLAGS.join(", ")}. ${USAGE}`,
     );
@@ -146,16 +106,6 @@ function parseArgs(argv = []) {
 
   if (sawApply) parsed.mode = "apply";
   if (sawPlan) parsed.mode = "plan";
-
-  if (parsed.artifact && !parsed.commit) {
-    throw new Error("--artifact exige --commit <sha>");
-  }
-  if (parsed.commit && !/^[a-f0-9]{40}$/.test(parsed.commit)) {
-    throw new Error("--commit exige SHA completo de 40 caracteres");
-  }
-  if (parsed.commit && !parsed.artifact) {
-    throw new Error("--commit só é aceito junto de --artifact");
-  }
 
   return parsed;
 }

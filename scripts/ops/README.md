@@ -28,5 +28,4 @@ por automação sem supervisão.
 - `docs/ops/staging-activation.md` (B)
 - `docs/ops/extended-build-window.md`
 - `docs/ops/extended-build-window-validation.md`
-- `docs/ops/release-artifact.md`
 - `docs/ops/report-template.md`

@@ -25,6 +25,7 @@ const {
   formatSnapshotSummary,
 } = require("./project-snapshot.cjs");
 const { acquireLock, releaseLock, defaultLockPath } = require("./self-update-lock.cjs");
+const { acquireWorkerBarrier, writeDrainAtomic } = require("./worker-barrier.cjs");
 const { captureArtifacts, restoreArtifacts } = require("./artifact-backup.cjs");
 const { checkBuildToolchain, formatCommandFailure } = require("./toolchain.cjs");
 const { readHealthConfig, waitForHealthyEndpoint } = require("./health-check.cjs");
@@ -43,7 +44,9 @@ const {
 const STAGES = [
   { id: "preflight", title: "Verificar ambiente (git, disco, Docker, Core)", writes: false },
   { id: "lock", title: "Pegar o lock de rollout", writes: true },
+  { id: "worker-barrier", title: "Adquirir a barreira do WorkerLock", writes: true },
   { id: "worker-drain", title: "Colocar o worker de deploy em draining", writes: true },
+  { id: "mesatta-before", title: "Health público do Mesatta antes da atualização", writes: false },
   { id: "git-check", title: "Verificar working tree (abortar se sujo)", writes: false },
   {
     id: "resource-preflight",
@@ -74,9 +77,11 @@ const STAGES = [
     writes: true,
   },
   { id: "migration", title: "prisma migrate deploy (só após backup válido)", writes: true },
+  { id: "mesatta-during", title: "Health público do Mesatta antes do restart do Core", writes: false },
   { id: "permissions", title: "Permissões dos arquivos do Core (.env 600, dev.db 600)", writes: true },
   { id: "pm2-restart", title: "Reiniciar SOMENTE o PM2 do Korrelo", writes: true },
   { id: "health-core", title: "Health do Core (API, web, PM2, banco)", writes: false },
+  { id: "mesatta-after", title: "Health público do Mesatta após o restart do Core", writes: false },
   { id: "snapshot-after", title: "Snapshot dos containers de projeto (leitura)", writes: false },
   { id: "compare-projects", title: "Comparar snapshots (divergência = falha crítica)", writes: false },
   {
@@ -112,7 +117,9 @@ const FORBIDDEN_DOCKER_COMMANDS = [
 const STAGE_PERCENT = {
   preflight: 2,
   lock: 4,
+  "worker-barrier": 4,
   "worker-drain": 5,
+  "mesatta-before": 6,
   "git-check": 8,
   "resource-preflight": 10,
   "snapshot-before": 12,
@@ -127,9 +134,11 @@ const STAGE_PERCENT = {
   "build-web": 70,
   "web-assets": 78,
   migration: 85,
+  "mesatta-during": 91,
   permissions: 90,
   "pm2-restart": 93,
   "health-core": 96,
+  "mesatta-after": 97,
   "snapshot-after": 98,
   "compare-projects": 99,
   "git-verify": 99,
@@ -247,6 +256,19 @@ async function countActiveDeploys({ dbPath, run }) {
   if (result.code !== 0) return 0;
   const count = Number.parseInt(result.stdout.trim(), 10);
   return Number.isFinite(count) ? count : 0;
+}
+
+/** Health público do Mesatta, sem ler nem imprimir o corpo. */
+async function checkMesattaHealth({ url, run }) {
+  if (!url) return { ok: true, skipped: true, reason: null };
+  const result = await run("curl", ["-fsS", "-o", "/dev/null", "--max-time", "8", url], {
+    timeoutMs: 15_000,
+  });
+  return {
+    ok: result.code === 0,
+    skipped: false,
+    reason: result.code === 0 ? null : "health público do Mesatta falhou",
+  };
 }
 
 /**
@@ -850,6 +872,8 @@ async function executeRollout({
   };
 
   let lockPath = null;
+  let workerBarrier = null;
+  let drainWritten = false;
   let snapshotBefore = null;
   // O rollback só faz sentido se o checkout alvo foi de fato atualizado.
   // Abortos que acontecem ANTES do git update (working tree sujo, alvo
@@ -952,9 +976,39 @@ async function executeRollout({
     lockPath = lock.path;
     record("lock", "ok", lockPath);
 
-    // ---------------------------------------------------------------- drain
-    fs.mkdirSync(path.dirname(config.drainFilePath), { recursive: true });
-    fs.writeFileSync(config.drainFilePath, JSON.stringify({ at: new Date().toISOString(), reason: "rollout" }));
+    // ---------------------------------------------------------------- mesatta antes
+    const mesattaBefore = await checkMesattaHealth({ url: config.mesattaHealthUrl, run });
+    if (!mesattaBefore.ok) {
+      record("mesatta-before", "failed", mesattaBefore.reason);
+      throw new Error(`health público do Mesatta falhou antes da atualização: ${config.mesattaHealthUrl}`);
+    }
+    record("mesatta-before", "ok", config.mesattaHealthUrl ?? "não configurado");
+
+    // ---------------------------------------------------------------- barreira + drain
+    // A barreira usa o MESMO deploy-worker.lock do Core. Só depois de
+    // adquiri-la o drain é escrito; assim nenhum worker que passou pelo check
+    // de drain consegue iniciar um job.
+    workerBarrier = await acquireWorkerBarrier({
+      lockPath: path.join(path.dirname(config.drainFilePath), "deploy-worker.lock"),
+      timeoutMs: 120_000,
+    });
+    if (!workerBarrier.ok) {
+      throw new Error(workerBarrier.reason || "não foi possível adquirir a barreira do worker");
+    }
+    record("worker-barrier", "ok", workerBarrier.lockPath);
+
+    const runningAfterBarrier = await countActiveDeploys({ dbPath: config.coreDbPath, run });
+    if (runningAfterBarrier > 0) {
+      throw new Error(
+        `existe ${runningAfterBarrier} job(s) running após a barreira; atualização recusada`,
+      );
+    }
+
+    writeDrainAtomic(config.drainFilePath, {
+      at: new Date().toISOString(),
+      reason: "rollout",
+    });
+    drainWritten = true;
     record("worker-drain", "ok", config.drainFilePath);
 
     // ---------------------------------------------------------------- git check
@@ -1245,6 +1299,13 @@ async function executeRollout({
     }
     record("permissions", "ok", ".env e dev.db com 600");
 
+    const mesattaDuring = await checkMesattaHealth({ url: config.mesattaHealthUrl, run });
+    if (!mesattaDuring.ok) {
+      record("mesatta-during", "failed", mesattaDuring.reason);
+      throw new Error("health público do Mesatta falhou durante a atualização (antes do restart do Core)");
+    }
+    record("mesatta-during", "ok", config.mesattaHealthUrl ?? "não configurado");
+
     // ---------------------------------------------------------------- pm2 (só o Core)
     const pm2 = await run("pm2", ["restart", ...config.pm2Apps], { cwd: targetRepoRoot, timeoutMs: 120_000 });
     if (pm2.code !== 0) {
@@ -1289,6 +1350,13 @@ async function executeRollout({
       `API e web respondendo (API em ${apiHealth.elapsedSec}s, web em ${webHealth.elapsedSec}s)`,
     );
 
+    const mesattaAfter = await checkMesattaHealth({ url: config.mesattaHealthUrl, run });
+    if (!mesattaAfter.ok) {
+      record("mesatta-after", "failed", mesattaAfter.reason);
+      throw new Error("health público do Mesatta falhou após o restart do Core");
+    }
+    record("mesatta-after", "ok", config.mesattaHealthUrl ?? "não configurado");
+
     // ---------------------------------------------------------------- snapshot after + comparação
     const snapshotAfter = await captureProjectSnapshot({ projects: config.projects, run, now });
     record("snapshot-after", "ok");
@@ -1329,11 +1397,29 @@ async function executeRollout({
     record("git-verify", "ok", `${finalGit.branch} @ ${String(finalGit.commit).slice(0, 8)}`);
 
     // ---------------------------------------------------------------- liberar worker
+    let drainRemoved = false;
     try {
       fs.rmSync(config.drainFilePath, { force: true });
+      drainRemoved = true;
     } catch {
-      /* best effort */
+      /* falha fechada: o drain permanece */
     }
+    if (!drainRemoved) {
+      record("worker-release", "failed", "drain não pôde ser removido; fila mantida bloqueada");
+      state.status = "recovery_required";
+      state.recoveryRequired = true;
+      writeStatus();
+      return {
+        ok: false,
+        dryRun: false,
+        state,
+        plan,
+        stages,
+        comparison,
+        error: "Core atualizado, mas o drain não pôde ser removido; fila mantida bloqueada",
+      };
+    }
+    drainWritten = false;
     record("worker-release", "ok");
 
     state.status = "completed";
@@ -1383,16 +1469,32 @@ async function executeRollout({
       state.recoveryCritical = rollback.critical === true;
     }
 
-    // Libera o worker (o Core precisa voltar a funcionar).
-    try {
-      fs.rmSync(config.drainFilePath, { force: true });
-    } catch {
-      /* best effort */
+    // Libera o worker somente quando é seguro: nada foi alterado, ou o
+    // rollback foi confirmado. Rollback deferred/required mantém o drain.
+    if (drainWritten) {
+      const safeToRelease = !targetUpdated || rollback?.ok === true;
+      if (safeToRelease) {
+        try {
+          fs.rmSync(config.drainFilePath, { force: true });
+          drainWritten = false;
+          record("worker-release", "ok", "drain removido após falha segura");
+        } catch {
+          record("worker-release", "failed", "drain mantido após falha na remoção");
+        }
+      } else {
+        record("worker-release", "failed", "rollback não confirmado; drain mantido");
+      }
     }
 
     writeStatus();
     return { ok: false, dryRun: false, state, stages, error: message, rollback };
   } finally {
+    if (workerBarrier?.ok) {
+      const released = workerBarrier.release();
+      if (!released) {
+        log("[rollout] aviso: barreira do worker não pôde ser removida pelo proprietário");
+      }
+    }
     if (lockPath && !dryRun) {
       releaseLock(lockPath);
     }
