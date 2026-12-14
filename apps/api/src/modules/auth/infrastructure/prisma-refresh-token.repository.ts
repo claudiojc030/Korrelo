@@ -17,14 +17,6 @@ export class PrismaRefreshTokenRepository implements RefreshTokenRepository {
     return row ? this.toDomain(row) : null;
   }
 
-  async findActiveByUserId(userId: string): Promise<RefreshToken[]> {
-    const rows = await this.prisma.refreshToken.findMany({
-      where: { userId, revokedAt: null, expiresAt: { gt: new Date() } },
-      orderBy: { lastUsedAt: "desc" },
-    });
-    return rows.map((row) => this.toDomain(row));
-  }
-
   async revokeIfActive(id: string, replacedByTokenHash: string | null): Promise<boolean> {
     const result = await this.prisma.refreshToken.updateMany({
       where: { id, revokedAt: null },
@@ -39,6 +31,7 @@ export class PrismaRefreshTokenRepository implements RefreshTokenRepository {
       create: {
         id: token.id,
         userId: token.userId,
+        sessionId: token.sessionId,
         tokenHash: token.tokenHash,
         userAgent: token.userAgent,
         ipAddress: token.ipAddress,
@@ -59,6 +52,7 @@ export class PrismaRefreshTokenRepository implements RefreshTokenRepository {
   private toDomain(row: {
     id: string;
     userId: string;
+    sessionId: string | null;
     tokenHash: string;
     userAgent: string | null;
     ipAddress: string | null;
@@ -79,6 +73,7 @@ export class PrismaRefreshTokenRepository implements RefreshTokenRepository {
       row.replacedByTokenHash,
       row.lastUsedAt,
       row.createdAt,
+      row.sessionId,
     );
   }
 }

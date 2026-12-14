@@ -133,8 +133,9 @@ export class AuthController {
   @Post("logout")
   @Public()
   async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const rawToken = req.cookies?.[REFRESH_TOKEN_COOKIE];
-    await this.logoutUseCase.execute(rawToken);
+    const rawRefreshToken = req.cookies?.[REFRESH_TOKEN_COOKIE];
+    const rawAccessToken = req.cookies?.[TOKEN_COOKIE];
+    await this.logoutUseCase.execute(rawRefreshToken, rawAccessToken);
     res.clearCookie(TOKEN_COOKIE, { path: "/" });
     res.clearCookie(REFRESH_TOKEN_COOKIE, { path: "/" });
     return { ok: true };
@@ -148,9 +149,8 @@ export class AuthController {
 
   @Get("sessions")
   async sessionsEndpoint(@Req() req: Request) {
-    const user = (req as Request & { user?: { sub: string } }).user;
-    const currentRawToken = req.cookies?.[REFRESH_TOKEN_COOKIE];
-    return this.listActiveSessions.execute(user!.sub, currentRawToken);
+    const user = (req as Request & { user?: { sub: string; sid?: string } }).user;
+    return this.listActiveSessions.execute(user!.sub, user!.sid);
   }
 
   @Delete("sessions/:id")

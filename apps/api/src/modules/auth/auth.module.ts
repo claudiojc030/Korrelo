@@ -16,6 +16,8 @@ import { RevokeSessionUseCase } from "./application/revoke-session.use-case";
 import { TokenPairIssuer } from "./application/token-pair-issuer";
 import { PrismaUserRepository } from "./infrastructure/prisma-user.repository";
 import { PrismaRefreshTokenRepository } from "./infrastructure/prisma-refresh-token.repository";
+import { PrismaSessionRepository } from "./infrastructure/prisma-session.repository";
+import { SessionRevocationNotifier } from "./application/session-revocation.notifier";
 import { BcryptPasswordHasher } from "./infrastructure/bcrypt-password-hasher";
 import { JsonWebTokenService } from "./infrastructure/jsonwebtoken-token-service";
 import { OtplibTwoFactorService } from "./infrastructure/otplib-two-factor.service";
@@ -24,6 +26,7 @@ import { PASSWORD_HASHER } from "./domain/password-hasher";
 import { TOKEN_SERVICE } from "./domain/token-service";
 import { TWO_FACTOR_SERVICE } from "./domain/two-factor-service";
 import { REFRESH_TOKEN_REPOSITORY } from "./domain/refresh-token.repository";
+import { SESSION_REPOSITORY } from "./domain/session.repository";
 import { PrismaService } from "../../infrastructure/prisma/prisma.service";
 
 @Module({
@@ -42,16 +45,24 @@ import { PrismaService } from "../../infrastructure/prisma/prisma.service";
     ListActiveSessionsUseCase,
     RevokeSessionUseCase,
     TokenPairIssuer,
+    SessionRevocationNotifier,
     { provide: USER_REPOSITORY, useClass: PrismaUserRepository },
     { provide: PASSWORD_HASHER, useClass: BcryptPasswordHasher },
     { provide: TOKEN_SERVICE, useClass: JsonWebTokenService },
     { provide: TWO_FACTOR_SERVICE, useClass: OtplibTwoFactorService },
     { provide: REFRESH_TOKEN_REPOSITORY, useClass: PrismaRefreshTokenRepository },
+    { provide: SESSION_REPOSITORY, useClass: PrismaSessionRepository },
     { provide: APP_GUARD, useClass: JwtAuthGuard },
   ],
   // PASSWORD_HASHER é exportado pra quem precisar confirmar a senha do
   // administrador sem duplicar a lógica de comparação (ex.: revelação
   // explícita de um segredo do Core em SettingsModule).
-  exports: [TOKEN_SERVICE, USER_REPOSITORY, PASSWORD_HASHER],
+  exports: [
+    TOKEN_SERVICE,
+    USER_REPOSITORY,
+    PASSWORD_HASHER,
+    SESSION_REPOSITORY,
+    SessionRevocationNotifier,
+  ],
 })
 export class AuthModule {}

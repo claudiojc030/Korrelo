@@ -155,8 +155,11 @@ describe("Auth flow (e2e)", () => {
       expect(res.body.username).toBe(username);
     });
 
-    it("rotaciona o par de tokens via /auth/refresh e invalida o refresh token antigo", async () => {
+    it("rotaciona o par de tokens via /auth/refresh mantendo a identidade da sessão", async () => {
       const oldRefreshCookie = refreshCookie;
+      const oldPayload = JSON.parse(
+        Buffer.from(accessCookie.split(".")[1], "base64url").toString("utf-8"),
+      ) as { sid: string; jti: string };
 
       const res = await request(app.getHttpServer())
         .post("/auth/refresh")
@@ -168,6 +171,13 @@ describe("Auth flow (e2e)", () => {
       expect(newAccessCookie).toBeTruthy();
       expect(newRefreshCookie).toBeTruthy();
       expect(newRefreshCookie).not.toBe(oldRefreshCookie);
+      const newPayload = JSON.parse(
+        Buffer.from(newAccessCookie!.split(".")[1], "base64url").toString("utf-8"),
+      ) as { sid: string; jti: string; iss: string; aud: string };
+      expect(newPayload.sid).toBe(oldPayload.sid);
+      expect(newPayload.jti).not.toBe(oldPayload.jti);
+      expect(newPayload.iss).toBe("korrelo");
+      expect(newPayload.aud).toBe("korrelo-core");
 
       // reuso do refresh token antigo dentro da janela de graça (corrida de
       // requisições concorrentes) ganha só um access token novo, não é tratado
@@ -183,11 +193,21 @@ describe("Auth flow (e2e)", () => {
       accessCookie = newAccessCookie!;
     });
 
-    it("logout revoga o refresh token no servidor", async () => {
+    it("logout revoga refresh e access token no servidor", async () => {
+      const beforeLogout = await request(app.getHttpServer())
+        .get("/auth/me")
+        .set("Cookie", [`korrelo_token=${accessCookie}`]);
+      expect(beforeLogout.status).toBe(200);
+
       const logout = await request(app.getHttpServer())
         .post("/auth/logout")
-        .set("Cookie", [`korrelo_refresh_token=${refreshCookie}`]);
+        .set("Cookie", [`korrelo_token=${accessCookie}`, `korrelo_refresh_token=${refreshCookie}`]);
       expect(logout.status).toBe(201);
+
+      const meAfterLogout = await request(app.getHttpServer())
+        .get("/auth/me")
+        .set("Cookie", [`korrelo_token=${accessCookie}`]);
+      expect(meAfterLogout.status).toBe(401);
 
       const refreshAfterLogout = await request(app.getHttpServer())
         .post("/auth/refresh")

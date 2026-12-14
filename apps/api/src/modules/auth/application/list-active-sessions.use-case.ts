@@ -1,6 +1,5 @@
 import { Inject, Injectable } from "@nestjs/common";
-import { REFRESH_TOKEN_REPOSITORY, type RefreshTokenRepository } from "../domain/refresh-token.repository";
-import { hashRefreshToken } from "../infrastructure/refresh-token-crypto";
+import { SESSION_REPOSITORY, type SessionRepository } from "../domain/session.repository";
 
 export interface ActiveSession {
   id: string;
@@ -15,12 +14,11 @@ export interface ActiveSession {
 @Injectable()
 export class ListActiveSessionsUseCase {
   constructor(
-    @Inject(REFRESH_TOKEN_REPOSITORY) private readonly refreshTokenRepository: RefreshTokenRepository,
+    @Inject(SESSION_REPOSITORY) private readonly sessionRepository: SessionRepository,
   ) {}
 
-  async execute(userId: string, currentRawToken: string | undefined): Promise<ActiveSession[]> {
-    const currentHash = currentRawToken ? hashRefreshToken(currentRawToken) : null;
-    const sessions = await this.refreshTokenRepository.findActiveByUserId(userId);
+  async execute(userId: string, currentSessionId: string | undefined): Promise<ActiveSession[]> {
+    const sessions = await this.sessionRepository.findActiveByUserId(userId);
 
     return sessions.map((session) => ({
       id: session.id,
@@ -29,7 +27,7 @@ export class ListActiveSessionsUseCase {
       createdAt: session.createdAt,
       lastUsedAt: session.lastUsedAt,
       expiresAt: session.expiresAt,
-      isCurrent: currentHash !== null && session.tokenHash === currentHash,
+      isCurrent: currentSessionId !== undefined && session.id === currentSessionId,
     }));
   }
 }

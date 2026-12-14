@@ -10,6 +10,7 @@ export class RefreshToken {
     public readonly replacedByTokenHash: string | null,
     public readonly lastUsedAt: Date,
     public readonly createdAt: Date,
+    public readonly sessionId: string | null = null,
   ) {}
 
   static create(
@@ -18,9 +19,22 @@ export class RefreshToken {
     expiresAt: Date,
     userAgent: string | null = null,
     ipAddress: string | null = null,
+    sessionId: string | null = null,
   ): RefreshToken {
     const now = new Date();
-    return new RefreshToken(crypto.randomUUID(), userId, tokenHash, userAgent, ipAddress, expiresAt, null, null, now, now);
+    return new RefreshToken(
+      crypto.randomUUID(),
+      userId,
+      tokenHash,
+      userAgent,
+      ipAddress,
+      expiresAt,
+      null,
+      null,
+      now,
+      now,
+      sessionId,
+    );
   }
 
   isValid(): boolean {
@@ -48,6 +62,7 @@ export class RefreshToken {
       replacedByTokenHash,
       this.lastUsedAt,
       this.createdAt,
+      this.sessionId,
     );
   }
 }

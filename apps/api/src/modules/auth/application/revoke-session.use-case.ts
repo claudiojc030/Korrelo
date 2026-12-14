@@ -1,15 +1,17 @@
 import { ForbiddenException, Inject, Injectable, NotFoundException } from "@nestjs/common";
 import { apiError } from "../../../infrastructure/api-error";
-import { REFRESH_TOKEN_REPOSITORY, type RefreshTokenRepository } from "../domain/refresh-token.repository";
+import { SESSION_REPOSITORY, type SessionRepository } from "../domain/session.repository";
+import { SessionRevocationNotifier } from "./session-revocation.notifier";
 
 @Injectable()
 export class RevokeSessionUseCase {
   constructor(
-    @Inject(REFRESH_TOKEN_REPOSITORY) private readonly refreshTokenRepository: RefreshTokenRepository,
+    @Inject(SESSION_REPOSITORY) private readonly sessionRepository: SessionRepository,
+    private readonly sessionRevocationNotifier: SessionRevocationNotifier,
   ) {}
 
   async execute(userId: string, sessionId: string): Promise<void> {
-    const session = await this.refreshTokenRepository.findById(sessionId);
+    const session = await this.sessionRepository.findById(sessionId);
     if (!session) {
       throw new NotFoundException(apiError("SESSION_NOT_FOUND", "Sessão não encontrada."));
     }
@@ -18,7 +20,8 @@ export class RevokeSessionUseCase {
     }
 
     if (session.revokedAt === null) {
-      await this.refreshTokenRepository.save(session.revoke());
+      await this.sessionRepository.revoke(session.id);
     }
+    this.sessionRevocationNotifier.notify(session.id);
   }
 }

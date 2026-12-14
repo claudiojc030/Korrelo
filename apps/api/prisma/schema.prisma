@@ -331,7 +331,23 @@ model User {
   twoFactorEnabled     Boolean        @default(false)
   twoFactorBackupCodes String?
   createdAt            DateTime       @default(now())
+  sessions             Session[]
   refreshTokens        RefreshToken[]
+}
+
+model Session {
+  id           String         @id @default(uuid())
+  userId       String
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userAgent    String?
+  ipAddress    String?
+  createdAt    DateTime       @default(now())
+  lastUsedAt   DateTime       @default(now())
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  refreshTokens RefreshToken[]
+
+  @@index([userId, revokedAt, expiresAt])
 }
 
 model MetricSample {
@@ -348,6 +364,8 @@ model RefreshToken {
   id         String    @id @default(uuid())
   userId     String
   user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessionId  String?
+  session    Session?  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   tokenHash  String    @unique
   userAgent  String?
   ipAddress  String?
@@ -359,4 +377,6 @@ model RefreshToken {
   replacedByTokenHash String?
   lastUsedAt DateTime  @default(now())
   createdAt  DateTime  @default(now())
+
+  @@index([sessionId])
 }
