@@ -162,4 +162,3 @@ describe("isolamento do editor de arquivos", () => {
     await expect(list.execute(projectId, "src/app.ts")).rejects.toBeInstanceOf(BadRequestException);
   });
 });
-
