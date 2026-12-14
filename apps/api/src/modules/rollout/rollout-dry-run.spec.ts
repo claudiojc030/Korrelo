@@ -89,6 +89,7 @@ describe("dry-run real do rollout (somente leitura)", () => {
       apiHealthUrl: "http://127.0.0.1:3001/health",
       webHealthUrl: "http://127.0.0.1:3000/",
       lockPath: path.join(tmpDir, "self-update.lock"),
+      workerLockPath: path.join(tmpDir, "deploy-worker.lock"),
       drainFilePath: path.join(tmpDir, "worker-drain"),
       statusDir: path.join(tmpDir, "rollouts"),
     };
@@ -108,8 +109,11 @@ describe("dry-run real do rollout (somente leitura)", () => {
       }
 
       if (command === "sqlite3") {
-        const sql = String(args[1] ?? "");
-        if (/DeployJob/.test(sql)) return { code: 0, stdout: "0\n", stderr: "" };
+        const sql = String(args.find((arg) => String(arg).includes("DeployJob")) ?? "");
+        if (/DeployJob/.test(sql)) {
+          const dbArg = args.find((arg) => String(arg).endsWith(".db")) ?? path.join(tmpDir, "dev.db");
+          return { code: 0, stdout: `0|${dbArg}\n`, stderr: "" };
+        }
         return { code: 0, stdout: "1\n", stderr: "" };
       }
 
@@ -228,7 +232,7 @@ describe("dry-run real do rollout (somente leitura)", () => {
     const result = await runDryRun();
 
     expect(result.preflight.core.activeDeploys).toBe(0);
-    expect(calls.some((call) => call.command === "sqlite3" && String(call.args[1]).includes("DeployJob"))).toBe(true);
+    expect(calls.some((call) => call.command === "sqlite3" && call.args.some((arg) => String(arg).includes("DeployJob")))).toBe(true);
   });
 
   it("6) dry-run verifica o health da API e do web", async () => {

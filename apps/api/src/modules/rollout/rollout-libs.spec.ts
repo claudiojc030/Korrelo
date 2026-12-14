@@ -408,6 +408,7 @@ describe("rollout - executor", () => {
       apiHealthUrl: "http://127.0.0.1:3001/health",
       webHealthUrl: "http://127.0.0.1:3000/",
       lockPath: path.join(tmpDir, "self-update.lock"),
+      workerLockPath: path.join(tmpDir, "deploy-worker.lock"),
       drainFilePath: path.join(tmpDir, "worker-drain"),
       statusDir: path.join(tmpDir, "rollouts"),
       ...overrides,
@@ -417,6 +418,7 @@ describe("rollout - executor", () => {
   function rolloutRunner(overrides: {
     dirty?: boolean;
     activeDeploys?: number;
+    deployQueryFailAt?: number;
     backupFails?: boolean;
     buildFails?: boolean;
     migrationFails?: boolean;
@@ -429,6 +431,7 @@ describe("rollout - executor", () => {
     // rollout e volta a responder na fase do rollback (2o restart).
     let pm2Restarts = 0;
     let inspectRound = 0;
+    let deployQueries = 0;
     const run = async (command: string, args: string[] = []): Promise<RunResult> => {
       calls.push({ command, args });
 
@@ -473,10 +476,16 @@ describe("rollout - executor", () => {
           if (dest) fs.writeFileSync(dest, "backup");
           return { code: 0, stdout: "", stderr: "" };
         }
-        if (realArgs[1]?.includes("DeployJob")) {
-          return { code: 0, stdout: `${overrides.activeDeploys ?? 0}\n`, stderr: "" };
+        const sqlArg = realArgs.find((arg) => String(arg).includes("DeployJob"));
+        if (sqlArg) {
+          deployQueries += 1;
+          if (overrides.deployQueryFailAt === deployQueries) {
+            return { code: 1, stdout: "", stderr: "sqlite indisponível" };
+          }
+          const dbArg = realArgs.find((arg) => String(arg).endsWith(".db")) ?? path.join(repoRoot, "apps", "api", "prisma", "dev.db");
+          return { code: 0, stdout: `${overrides.activeDeploys ?? 0}|${dbArg}\n`, stderr: "" };
         }
-        return { code: 0, stdout: "", stderr: "" };
+        return { code: 0, stdout: "1\n", stderr: "" };
       }
 
       if (realCommand === "docker") {
@@ -577,6 +586,30 @@ describe("rollout - executor", () => {
 
     expect(result.ok).toBe(false);
     expect(result.error).toContain("deploy(s) de projeto em andamento");
+  });
+
+  it("2b) falha de consulta ANTES da barreira bloqueia sem criar lock/drain", async () => {
+    const config = makeConfig();
+    const { run } = rolloutRunner({ deployQueryFailAt: 1 });
+    const result = await runRollout({ config, run });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("Não foi possível confirmar");
+    expect(fs.existsSync(config.lockPath)).toBe(false);
+    expect(fs.existsSync(config.workerLockPath)).toBe(false);
+    expect(fs.existsSync(config.drainFilePath)).toBe(false);
+  });
+
+  it("2c) falha de consulta APÓS a barreira bloqueia e não escreve drain", async () => {
+    const config = makeConfig();
+    const { run } = rolloutRunner({ deployQueryFailAt: 2 });
+    const result = await runRollout({ config, run });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("após a barreira");
+    expect(fs.existsSync(config.lockPath)).toBe(false);
+    expect(fs.existsSync(config.workerLockPath)).toBe(false);
+    expect(fs.existsSync(config.drainFilePath)).toBe(false);
   });
 
   it("3) o backup acontece ANTES da migration", async () => {

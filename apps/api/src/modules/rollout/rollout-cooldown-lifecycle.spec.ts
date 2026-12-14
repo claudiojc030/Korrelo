@@ -263,3 +263,5 @@ describe("rollout - o processo vive durante o cooldown de recursos", () => {
     expect(runner).toContain("unref()` aqui é CORRETO");
   });
 });
+
+export {};

@@ -42,6 +42,10 @@ const {
 } = require("./lib/rollout.cjs");
 const { parseArgs, USAGE } = require("./lib/cli-args.cjs");
 const { applyMarker, parseMarker, sanitizeReason, updateJob } = require("./lib/self-update-job.cjs");
+const {
+  resolveWorkerPaths,
+  resolveCoreDatabasePath,
+} = require("./lib/core-runtime.cjs");
 
 const EXECUTOR_ROOT = path.resolve(__dirname, "..", "..", "..", "..");
 const CONFIG_PATH = path.join(EXECUTOR_ROOT, "apps", "api", "scripts", "rollout", "rollout.config.json");
@@ -117,6 +121,18 @@ function loadConfig({ executorRoot, repoRoot }) {
     file = {};
   }
   const targetRepoRoot = path.resolve(repoRoot ?? executorRoot);
+  const coreEnvPath = path.join(targetRepoRoot, "apps", "api", ".env");
+  const workerPaths = resolveWorkerPaths({
+    coreRoot: targetRepoRoot,
+    coreEnvPath,
+    env: process.env,
+  });
+  const database = resolveCoreDatabasePath({
+    coreRoot: targetRepoRoot,
+    coreEnvPath,
+    env: process.env,
+  });
+
   return {
     ...base,
     ...file,
@@ -124,10 +140,19 @@ function loadConfig({ executorRoot, repoRoot }) {
     targetRepoRoot,
     // alias de compatibilidade: o alvo é o "repoRoot" do rollout.
     repoRoot: targetRepoRoot,
-    coreDbPath: path.join(targetRepoRoot, "apps", "api", "prisma", "dev.db"),
-    coreEnvPath: path.join(targetRepoRoot, "apps", "api", ".env"),
+    coreDbPath: database.databasePath,
+    coreEnvPath,
     coreBackupDir: path.join(os.homedir(), "korrelo-backups"),
     artifactBackupDir: path.join(os.homedir(), "korrelo-artifact-backups"),
+    // O lock da barreira é o MESMO do worker; não deriva do drain.
+    workerLockPath: workerPaths.workerLockPath,
+    drainFilePath: workerPaths.drainPath,
+    coreRuntime: {
+      workerLockPath: workerPaths.workerLockPath,
+      drainPath: workerPaths.drainPath,
+      databasePath: database.databasePath,
+      databaseSource: database.source,
+    },
   };
 }
 
@@ -280,16 +305,19 @@ async function main() {
     process.exit(1);
   }
 
-  const config = loadConfig({ executorRoot: EXECUTOR_ROOT, repoRoot: args.repoRoot });
-
   // ------------------------------------------------- validação do checkout alvo
-  const target = await inspectTargetRepo({ targetRepoRoot: config.targetRepoRoot, run });
+  // Resolver DATABASE_URL/lock/drain exige um alvo válido. Um caminho
+  // inválido deve falhar como checkout inválido, antes de ler o .env errado.
+  const candidateTargetRoot = path.resolve(args.repoRoot ?? EXECUTOR_ROOT);
+  const target = await inspectTargetRepo({ targetRepoRoot: candidateTargetRoot, run });
   if (target.error) {
     console.error(`[rollout] ERRO: checkout alvo inválido: ${target.error}`);
     console.error("[rollout] nada foi executado (sem lock, sem drain, sem backup).");
     failJob(`checkout alvo inválido: ${target.error}`);
     process.exit(1);
   }
+
+  const config = loadConfig({ executorRoot: EXECUTOR_ROOT, repoRoot: args.repoRoot });
 
   console.log(`[rollout] executor: ${config.executorRoot}`);
   console.log(`[rollout] checkout alvo: ${config.targetRepoRoot} (branch=${target.branch ?? "detached"})`);

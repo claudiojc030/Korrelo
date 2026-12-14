@@ -107,6 +107,7 @@ describe("rollout - guarda de recursos do host (protege a produção durante o b
       apiHealthUrl: "http://127.0.0.1:3001/health",
       webHealthUrl: "http://127.0.0.1:3000/",
       lockPath: path.join(tmpDir, "self-update.lock"),
+      workerLockPath: path.join(tmpDir, "deploy-worker.lock"),
       drainFilePath: path.join(tmpDir, "worker-drain"),
       statusDir: path.join(tmpDir, "rollouts"),
       ...overrides,
@@ -162,14 +163,14 @@ describe("rollout - guarda de recursos do host (protege a produção durante o b
       }
 
       if (command === "sqlite3") {
-        const sql = String(args[1] ?? "");
+        const sql = String(args.find((arg) => String(arg).includes("DeployJob")) ?? args[1] ?? "");
         if (sql.startsWith(".backup")) {
           const dest = /'([^']+)'/.exec(sql)?.[1];
           if (dest) fs.writeFileSync(dest, "backup");
           return { code: 0, stdout: "", stderr: "" };
         }
         if (sql.startsWith("PRAGMA integrity_check")) return { code: 0, stdout: "ok\n", stderr: "" };
-        if (sql.includes("DeployJob")) return { code: 0, stdout: "0\n", stderr: "" };
+        if (sql.includes("DeployJob")) { const dbArg = args.find((arg) => String(arg).endsWith(".db")) ?? "db"; return { code: 0, stdout: `0|${dbArg}\n`, stderr: "" }; }
         return { code: 0, stdout: "1\n", stderr: "" };
       }
 

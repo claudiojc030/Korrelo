@@ -25,7 +25,12 @@ const {
   formatSnapshotSummary,
 } = require("./project-snapshot.cjs");
 const { acquireLock, releaseLock, defaultLockPath } = require("./self-update-lock.cjs");
-const { acquireWorkerBarrier, writeDrainAtomic } = require("./worker-barrier.cjs");
+const {
+  acquireWorkerBarrier,
+  acquireRolloutDrain,
+  releaseRolloutDrain,
+} = require("./worker-barrier.cjs");
+const { countActiveDeploysReadOnly, resolveWorkerPaths } = require("./core-runtime.cjs");
 const { captureArtifacts, restoreArtifacts } = require("./artifact-backup.cjs");
 const { checkBuildToolchain, formatCommandFailure } = require("./toolchain.cjs");
 const { readHealthConfig, waitForHealthyEndpoint } = require("./health-check.cjs");
@@ -177,8 +182,13 @@ function defaultConfig(repoRoot) {
     apiHealthUrl: "http://127.0.0.1:3001/health",
     webHealthUrl: "http://127.0.0.1:3000/",
     mesattaHealthUrl: "https://mesatta.com.br/health/ready",
+    // lockPath = lock do rollout; workerLockPath = MESMO lock do worker.
     lockPath: defaultLockPath(),
-    drainFilePath: path.join(os.homedir(), ".korrelo", "worker-drain"),
+    workerLockPath: path.join(
+      process.env.KORRELO_LOCK_DIR?.trim() || path.join(os.homedir(), ".korrelo"),
+      "deploy-worker.lock",
+    ),
+    drainFilePath: process.env.KORRELO_DRAIN_FILE?.trim() || path.join(os.homedir(), ".korrelo", "worker-drain"),
     statusDir: path.join(os.homedir(), ".korrelo", "rollouts"),
   };
 }
@@ -243,19 +253,18 @@ async function listMigrationsFromCommit({ repoRoot, commit, run, migrationsDir =
 
 /**
  * Verifica se existe um deploy de projeto EM ANDAMENTO (read-only, direto
- * no banco do Core). Se houver, o rollout é abortado: atualizar o Korrelo no
- * meio de um deploy de projeto é proibido.
+ * no banco efetivo do Core). Se houver QUALQUER dúvida, o resultado é
+ * fail-closed: o rollout não pode seguir.
  *
- * Se a tabela ainda não existir (primeiro rollout, antes da migration), a
- * consulta falha e o resultado é tratado como "nenhum job em andamento".
+ * A função NUNCA converte erro/timeout/saída inválida em "zero jobs".
  */
-async function countActiveDeploys({ dbPath, run }) {
-  const result = await run("sqlite3", [dbPath, "SELECT COUNT(*) FROM DeployJob WHERE status='running';"], {
-    timeoutMs: 15_000,
+async function countActiveDeploys({ dbPath, run, timeoutMs = 15_000 }) {
+  return countActiveDeploysReadOnly({
+    databasePath: dbPath,
+    run,
+    timeoutMs,
+    busyTimeoutMs: 5_000,
   });
-  if (result.code !== 0) return 0;
-  const count = Number.parseInt(result.stdout.trim(), 10);
-  return Number.isFinite(count) ? count : 0;
 }
 
 /** Health público do Mesatta, sem ler nem imprimir o corpo. */
@@ -333,8 +342,12 @@ function isReadOnlyCommand(command, args) {
   if (allowed === null) {
     // Comandos sem subcomando: valida os argumentos.
     if (command === "sqlite3") {
-      const sql = String(args[1] ?? "");
-      return /^\s*(select|pragma)\b/i.test(sql);
+      const sqlArg = args.find((arg) => /^\s*(select|pragma)\b/i.test(String(arg)));
+      if (sqlArg === undefined) return false;
+      const sql = String(sqlArg);
+      // O dry-run aceita apenas consulta; nenhum DDL/DML mesmo depois de
+      // SELECT, e nenhum anexo de outro banco.
+      return !/\b(insert|update|delete|drop|alter|create|replace|vacuum|attach|detach|reindex)\b/i.test(sql);
     }
     if (command === "curl") {
       const joined = args.join(" ");
@@ -517,9 +530,17 @@ async function runReadOnlyPreflight({
 
   // ---------------------------------------------------------------- 2) Core
   const databaseExists = fs.existsSync(config.coreDbPath);
-  const sqliteProbe = await readOnlyRun("sqlite3", [config.coreDbPath, "SELECT 1;"], { timeoutMs: 10_000 });
-  const sqliteAccessible = sqliteProbe.code === 0;
-  const activeDeploys = await countActiveDeploys({ dbPath: config.coreDbPath, run: readOnlyRun });
+  const sqliteProbe = await readOnlyRun(
+    "sqlite3",
+    ["-readonly", config.coreDbPath, "SELECT 1;"],
+    { timeoutMs: 10_000 },
+  );
+  const sqliteAccessible = sqliteProbe.code === 0 && sqliteProbe.timedOut !== true;
+  const activeDeployCheck = await countActiveDeploys({
+    dbPath: config.coreDbPath,
+    run: readOnlyRun,
+  });
+  const activeDeploys = activeDeployCheck.ok ? activeDeployCheck.count : null;
   const migrations = listMigrations({ repoRoot: targetRepoRoot });
   const migrationsCandidate = await listMigrationsFromCommit({
     repoRoot: targetRepoRoot,
@@ -533,8 +554,12 @@ async function runReadOnlyPreflight({
   );
   check(
     "core: nenhum deploy em andamento",
-    activeDeploys === 0,
-    activeDeploys === 0 ? "nenhum job running" : `${activeDeploys} job(s) running`,
+    activeDeployCheck.ok && activeDeploys === 0,
+    activeDeployCheck.ok
+      ? activeDeploys === 0
+        ? "nenhum job running"
+        : `${activeDeploys} job(s) running`
+      : `consulta de jobs indisponível: ${activeDeployCheck.reason}`,
   );
 
   // ---------------------------------------------------------------- 3) Host
@@ -613,6 +638,7 @@ async function runReadOnlyPreflight({
       databaseExists,
       sqliteAccessible,
       activeDeploys,
+      activeDeployCheck,
       migrations,
       migrationsCandidate,
     },
@@ -674,7 +700,8 @@ async function planRollout({ config, run, now = new Date() }) {
   const git = await inspectGitState({ cwd: targetRepoRoot, run });
   const migrations = listMigrations({ repoRoot: targetRepoRoot });
   const backupName = `core-pre-update-${timestamp(now)}.db`;
-  const activeDeploys = await countActiveDeploys({ dbPath: config.coreDbPath, run });
+  const activeDeployCheck = await countActiveDeploys({ dbPath: config.coreDbPath, run });
+  const activeDeploys = activeDeployCheck.ok ? activeDeployCheck.count : null;
   const candidateResult = await run("git", ["-C", targetRepoRoot, "rev-parse", "--verify", "origin/main"], {
     timeoutMs: 10_000,
   });
@@ -706,6 +733,7 @@ async function planRollout({ config, run, now = new Date() }) {
       candidateCommit,
     },
     activeDeploys,
+    activeDeployCheck,
     backup: {
       wouldCreate: path.join(resolvePath(config.coreBackupDir), backupName),
       database: config.coreDbPath,
@@ -874,6 +902,7 @@ async function executeRollout({
   let lockPath = null;
   let workerBarrier = null;
   let drainWritten = false;
+  let drainAdoptedSelfUpdate = false;
   let snapshotBefore = null;
   // O rollback só faz sentido se o checkout alvo foi de fato atualizado.
   // Abortos que acontecem ANTES do git update (working tree sujo, alvo
@@ -955,6 +984,13 @@ async function executeRollout({
     }
 
     // Nenhum rollout do Core começa no meio de um deploy de projeto.
+    // Falha de consulta NÃO é ausência de jobs: fail-closed.
+    if (!plan.activeDeployCheck?.ok) {
+      throw new Error(
+        `Não foi possível confirmar que não há deploy em andamento (${plan.activeDeployCheck?.reason ?? "consulta indisponível"}). ` +
+          "O rollout do Core foi recusado sem alterar nada.",
+      );
+    }
     if (plan.activeDeploys > 0) {
       throw new Error(
         `Existe ${plan.activeDeploys} deploy(s) de projeto em andamento: o rollout do Korrelo foi recusado. ` +
@@ -988,8 +1024,15 @@ async function executeRollout({
     // A barreira usa o MESMO deploy-worker.lock do Core. Só depois de
     // adquiri-la o drain é escrito; assim nenhum worker que passou pelo check
     // de drain consegue iniciar um job.
+    const effectiveWorkerLockPath =
+      config.workerLockPath ||
+      resolveWorkerPaths({
+        coreRoot: targetRepoRoot,
+        coreEnvPath: config.coreEnvPath,
+        env: process.env,
+      }).workerLockPath;
     workerBarrier = await acquireWorkerBarrier({
-      lockPath: path.join(path.dirname(config.drainFilePath), "deploy-worker.lock"),
+      lockPath: effectiveWorkerLockPath,
       timeoutMs: 120_000,
     });
     if (!workerBarrier.ok) {
@@ -997,19 +1040,27 @@ async function executeRollout({
     }
     record("worker-barrier", "ok", workerBarrier.lockPath);
 
-    const runningAfterBarrier = await countActiveDeploys({ dbPath: config.coreDbPath, run });
-    if (runningAfterBarrier > 0) {
+    const activeAfterBarrier = await countActiveDeploys({ dbPath: config.coreDbPath, run });
+    if (!activeAfterBarrier.ok) {
       throw new Error(
-        `existe ${runningAfterBarrier} job(s) running após a barreira; atualização recusada`,
+        `Não foi possível confirmar jobs após a barreira (${activeAfterBarrier.reason}); ` +
+          "atualização recusada sem drain.",
+      );
+    }
+    if (activeAfterBarrier.count > 0) {
+      throw new Error(
+        `existe ${activeAfterBarrier.count} job(s) running após a barreira; atualização recusada`,
       );
     }
 
-    writeDrainAtomic(config.drainFilePath, {
+    const drain = acquireRolloutDrain({
+      drainPath: config.drainFilePath,
       at: new Date().toISOString(),
-      reason: "rollout",
     });
+    if (!drain.ok) throw new Error(drain.reason || "não foi possível criar/adotar o worker-drain");
     drainWritten = true;
-    record("worker-drain", "ok", config.drainFilePath);
+    drainAdoptedSelfUpdate = drain.adopted === true;
+    record("worker-drain", "ok", drain.adopted ? `${config.drainFilePath} (self-update adotado)` : config.drainFilePath);
 
     // ---------------------------------------------------------------- git check
     const git = await inspectGitState({ cwd: targetRepoRoot, run });
@@ -1397,13 +1448,10 @@ async function executeRollout({
     record("git-verify", "ok", `${finalGit.branch} @ ${String(finalGit.commit).slice(0, 8)}`);
 
     // ---------------------------------------------------------------- liberar worker
-    let drainRemoved = false;
-    try {
-      fs.rmSync(config.drainFilePath, { force: true });
-      drainRemoved = true;
-    } catch {
-      /* falha fechada: o drain permanece */
-    }
+    const drainRemoved = releaseRolloutDrain({
+      drainPath: config.drainFilePath,
+      adopted: drainAdoptedSelfUpdate,
+    });
     if (!drainRemoved) {
       record("worker-release", "failed", "drain não pôde ser removido; fila mantida bloqueada");
       state.status = "recovery_required";
@@ -1475,11 +1523,15 @@ async function executeRollout({
     if (drainWritten) {
       const safeToRelease = !targetUpdated || rollback?.ok === true;
       if (safeToRelease) {
-        try {
-          fs.rmSync(config.drainFilePath, { force: true });
+        if (
+          releaseRolloutDrain({
+            drainPath: config.drainFilePath,
+            adopted: drainAdoptedSelfUpdate,
+          })
+        ) {
           drainWritten = false;
           record("worker-release", "ok", "drain removido após falha segura");
-        } catch {
+        } else {
           record("worker-release", "failed", "drain mantido após falha na remoção");
         }
       } else {
@@ -1537,10 +1589,67 @@ async function canFastArtifactRollback({
   run,
 }) {
   if (!previousCommit || !candidateCommit) return { ok: false, reason: "commits desconhecidos" };
-  const names = new Set((artifactSnapshot?.captured ?? []).map((item) => item.name));
+
+  // A instalação só pode estar no commit candidato. Se o HEAD já estiver em
+  // outro estado, os artefatos capturados não representam esta instalação.
+  const head = await run("git", ["-C", targetRepoRoot, "rev-parse", "HEAD"], {
+    timeoutMs: 10_000,
+  });
+  if (head.code !== 0) return { ok: false, reason: "não foi possível ler o HEAD atual" };
+  const headCommit = String(head.stdout ?? "").trim().toLowerCase();
+  if (headCommit !== String(candidateCommit).trim().toLowerCase()) {
+    return { ok: false, reason: "HEAD atual difere do candidato; identidade não comprovada" };
+  }
+
+  // Alterações rastreadas podem indicar instalação parcial/inconsistente.
+  const status = await run(
+    "git",
+    ["-C", targetRepoRoot, "status", "--porcelain", "--untracked-files=no"],
+    { timeoutMs: 10_000 },
+  );
+  if (status.code !== 0) return { ok: false, reason: "não foi possível ler o working tree" };
+  if (String(status.stdout ?? "").trim()) {
+    return { ok: false, reason: "working tree possui alterações rastreadas" };
+  }
+
+  if (
+    !previousCommit ||
+    !candidateCommit ||
+    String(previousCommit).trim() === String(candidateCommit).trim()
+  ) {
+    return { ok: false, reason: "commits anterior/candidato inválidos" };
+  }
+
+  const ancestor = await run(
+    "git",
+    ["-C", targetRepoRoot, "merge-base", "--is-ancestor", previousCommit, candidateCommit],
+    { timeoutMs: 10_000 },
+  );
+  if (ancestor.code !== 0) {
+    return { ok: false, reason: "commit anterior não é ancestral do candidato" };
+  }
+
+  const captured = Array.isArray(artifactSnapshot?.captured) ? artifactSnapshot.captured : [];
+  const names = new Set(captured.map((item) => item.name));
   if (!names.has("api-dist") || !names.has("shared-types-dist")) {
     return { ok: false, reason: "snapshot de artefatos incompleto" };
   }
+  if (!artifactSnapshot?.root || !fs.existsSync(artifactSnapshot.root)) {
+    return { ok: false, reason: "raiz do snapshot de artefatos ausente" };
+  }
+  for (const item of captured) {
+    if (
+      !item ||
+      typeof item.to !== "string" ||
+      !item.to ||
+      typeof item.rel !== "string" ||
+      !item.rel ||
+      !fs.existsSync(item.to)
+    ) {
+      return { ok: false, reason: `snapshot do artefato inválido: ${item?.name ?? "desconhecido"}` };
+    }
+  }
+
   const diff = await run(
     "git",
     [
@@ -1874,6 +1983,7 @@ module.exports = {
   executeRollout,
   rollbackCore,
   canFastArtifactRollback,
+  countActiveDeploys,
   listMigrations,
   defaultConfig,
 };
