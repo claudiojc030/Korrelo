@@ -72,6 +72,7 @@ describe("rollout - install com devDependencies, toolchain e diagnóstico", () =
       pm2Apps: ["korrelo-api", "korrelo-web"],
       apiHealthUrl: "http://127.0.0.1:3001/health",
       webHealthUrl: "http://127.0.0.1:3000/",
+      targetSha: "2222222222222222222222222222222222222222",
       lockPath: path.join(tmpDir, "self-update.lock"),
       workerLockPath: path.join(tmpDir, "deploy-worker.lock"),
       drainFilePath: path.join(tmpDir, "worker-drain"),
@@ -102,6 +103,7 @@ describe("rollout - install com devDependencies, toolchain e diagnóstico", () =
   ) {
     const repoRoot = path.join(tmpDir, "repo");
     let gitUpdated = false;
+    let head = "1111111111111111111111111111111111111111";
     return async (
       command: string,
       args: string[] = [],
@@ -165,8 +167,13 @@ describe("rollout - install com devDependencies, toolchain e diagnóstico", () =
         if (gitArgs[0] === "branch" && gitArgs[1] === "--show-current") {
           return { code: 0, stdout: "main\n", stderr: "" };
         }
-        if (gitArgs[0] === "pull") {
+        if (gitArgs[0] === "merge") {
           gitUpdated = true;
+          head = gitArgs[gitArgs.length - 1] ?? head;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (gitArgs[0] === "reset") {
+          head = gitArgs[gitArgs.length - 1] ?? head;
           return { code: 0, stdout: "", stderr: "" };
         }
         if (gitArgs[0] === "status") {
@@ -181,8 +188,8 @@ describe("rollout - install com devDependencies, toolchain e diagnóstico", () =
           return { code: 0, stdout: "", stderr: "" };
         }
         if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--abbrev-ref") return { code: 0, stdout: "main\n", stderr: "" };
-        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--verify") return { code: 0, stdout: "c2c2c2c\n", stderr: "" };
-        if (gitArgs[0] === "rev-parse") return { code: 0, stdout: "c1c1c1c\n", stderr: "" };
+        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--verify") return { code: 0, stdout: "2222222222222222222222222222222222222222\n", stderr: "" };
+        if (gitArgs[0] === "rev-parse") return { code: 0, stdout: `${head}\n`, stderr: "" };
         return { code: 0, stdout: "", stderr: "" };
       }
 
@@ -401,7 +408,7 @@ describe("rollout - install com devDependencies, toolchain e diagnóstico", () =
     );
     expect(checkout).toBeDefined();
     const reset = calls.find((call) => call.command === "git" && call.args.includes("reset"));
-    expect(reset?.args[reset.args.length - 1]).toBe("c1c1c1c");
+    expect(reset?.args[reset.args.length - 1]).toBe("1111111111111111111111111111111111111111");
   });
 
   it("14) o recovery não deixa detached HEAD", async () => {
@@ -409,7 +416,7 @@ describe("rollout - install com devDependencies, toolchain e diagnóstico", () =
     const result = await runRollout({ config: makeConfig(), run });
 
     expect(result.state.rollback?.git?.branch).toBe("main");
-    expect(result.state.rollback?.git?.commit).toBe("c1c1c1c");
+    expect(result.state.rollback?.git?.commit).toBe("1111111111111111111111111111111111111111");
   });
 
   it("15) working tree inesperado DEPOIS do git-update bloqueia o reset", async () => {

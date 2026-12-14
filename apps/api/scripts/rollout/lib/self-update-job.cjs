@@ -26,7 +26,7 @@ const STEP_MARKER = "__KORRELO_UPDATE_STEP__";
 const DONE_MARKER = "__KORRELO_UPDATE_DONE__";
 const META_MARKER = "__KORRELO_UPDATE_META__";
 
-const META_KEYS = ["executorCommit", "previousCommit", "candidateCommit", "previousBranch"];
+const META_KEYS = ["executorCommit", "previousCommit", "candidateCommit", "authorizedCommit", "previousBranch"];
 
 /** Lê o job (null se ainda não existe/corrompido). */
 function readJob(jobFile) {

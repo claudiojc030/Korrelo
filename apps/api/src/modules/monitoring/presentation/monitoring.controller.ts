@@ -140,8 +140,8 @@ export class MonitoringController {
   }
 
   @Post("update/start")
-  startUpdate() {
-    return this.startSelfUpdate.execute();
+  startUpdate(@Body() body?: { targetSha?: string }) {
+    return this.startSelfUpdate.execute(body?.targetSha);
   }
 
   @Get("update/status")
@@ -157,8 +157,8 @@ export class MonitoringController {
    * navegador e à queda do WebSocket.
    */
   @Post("self-update")
-  async startSelfUpdateDetached() {
-    const result = await this.startSelfUpdate.execute();
+  async startSelfUpdateDetached(@Body() body?: { targetSha?: string }) {
+    const result = await this.startSelfUpdate.execute(body?.targetSha);
     return { jobId: result.jobId, status: result.status, alreadyRunning: result.alreadyRunning };
   }
 

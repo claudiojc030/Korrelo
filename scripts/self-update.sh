@@ -35,5 +35,29 @@ if [ ! -f "$CLI" ]; then
   exit 1
 fi
 
+TARGET_SHA="${KORRELO_AUTHORIZED_SHA:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --target-sha)
+      [ "$#" -ge 2 ] || { echo "__KORRELO_UPDATE_DONE__|failed|--target-sha sem valor"; exit 1; }
+      TARGET_SHA="$2"
+      shift 2
+      ;;
+    --target-sha=*)
+      TARGET_SHA="${1#--target-sha=}"
+      shift
+      ;;
+    *)
+      echo "__KORRELO_UPDATE_DONE__|failed|argumento desconhecido: $1"
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "$TARGET_SHA" ]; then
+  echo "__KORRELO_UPDATE_DONE__|failed|SHA autorizado ausente"
+  exit 1
+fi
+
 echo "[self-update] delegando para o executor de rollout seguro: $CLI"
-exec node "$CLI" --apply
+exec node "$CLI" --apply --target-sha "$TARGET_SHA"

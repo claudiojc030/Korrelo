@@ -32,8 +32,10 @@ export interface SelfUpdateJob {
   executorCommit: string | null;
   /** Commit que estava no checkout alvo antes do update. */
   previousCommit: string | null;
-  /** Commit candidato (origin/main do alvo). */
+  /** Commit candidato observado (origin/main do alvo). */
   candidateCommit: string | null;
+  /** SHA completo autorizado pelo servidor antes de iniciar o update. */
+  authorizedCommit?: string | null;
   /** Branch do checkout alvo antes do update. */
   previousBranch: string | null;
   currentStage: string | null;
@@ -71,6 +73,7 @@ export function createSelfUpdateJob(id: string, now = new Date()): SelfUpdateJob
     executorCommit: null,
     previousCommit: null,
     candidateCommit: null,
+    authorizedCommit: null,
     previousBranch: null,
     currentStage: null,
     progress: 0,

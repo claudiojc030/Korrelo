@@ -15,6 +15,7 @@ import { FileSelfUpdateJobRepository } from "../monitoring/infrastructure/file-s
 import { DeployQueueService } from "../projects/infrastructure/deploy-queue.service";
 
 const mockedSpawn = spawn as unknown as jest.Mock;
+const FULL_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /**
  * Proteções de rollout (Wave 2.5) no lado da API.
@@ -112,7 +113,7 @@ describe("rollout - proteções na API", () => {
     const drained: string[] = [];
     const updater = makeUpdater(fakeQueue({ drained }));
 
-    await expect(updater.start()).rejects.toThrow(/Working tree contains local changes/);
+    await expect(updater.start(FULL_SHA)).rejects.toThrow(/Working tree contains local changes/);
     // Nada foi executado e o worker nem entrou em drain.
     expect(mockedSpawn).not.toHaveBeenCalled();
     expect(drained).toEqual([]);
@@ -122,7 +123,7 @@ describe("rollout - proteções na API", () => {
     const drained: string[] = [];
     const updater = makeUpdater(fakeQueue({ activeJob: true, drained }));
 
-    await expect(updater.start()).rejects.toThrow(/deploy de projeto em andamento/);
+    await expect(updater.start(FULL_SHA)).rejects.toThrow(/deploy de projeto em andamento/);
     expect(mockedSpawn).not.toHaveBeenCalled();
     expect(drained).toEqual([]);
   });
@@ -133,7 +134,7 @@ describe("rollout - proteções na API", () => {
 
     mockedSpawn.mockImplementation(() => ({ unref: () => undefined, pid: 1234 }) as never);
 
-    const result = await updater.start();
+    const result = await updater.start(FULL_SHA);
 
     expect(result.alreadyRunning).toBe(false);
     expect(result.jobId).toBeTruthy();
@@ -145,8 +146,38 @@ describe("rollout - proteções na API", () => {
     expect(command).toBe(process.execPath);
     expect(String(args[0])).toContain("launch-detached.cjs");
     expect(String(args)).toContain("self-update.sh");
+    const targetMatches = String(args).match(new RegExp(FULL_SHA, "g")) ?? [];
+    expect(targetMatches.length).toBeGreaterThanOrEqual(2);
     // E o processo é desacoplado (detached + unref).
     expect((options as { detached?: boolean }).detached).toBe(true);
+  });
+
+  it("servidor resolve o candidato remoto e persiste authorizedCommit antes do spawn", async () => {
+    const drained: string[] = [];
+    const checker = { check: async () => ({ checked: true, currentCommit: "1".repeat(40), remoteCommit: FULL_SHA, commitsBehind: 1, updateAvailable: true }) };
+    const repo = new FileSelfUpdateJobRepository();
+    const updater = new ScriptSelfUpdater(fakeQueue({ drained }), repo, checker as never);
+    mockedSpawn.mockImplementation(() => ({ unref: () => undefined, pid: 4321 }) as never);
+
+    // Sem SHA do frontend: o servidor resolve o candidato remoto atual.
+    const result = await updater.start();
+    expect(result.alreadyRunning).toBe(false);
+    const job = await repo.findById(result.jobId);
+    expect(job?.authorizedCommit).toBe(FULL_SHA);
+    expect(job?.candidateCommit).toBe(FULL_SHA);
+    const [, args] = mockedSpawn.mock.calls[0];
+    expect(String(args)).toContain(FULL_SHA);
+  });
+
+  it("candidato remoto mudou: exige nova confirmação (409) e não dispara nada", async () => {
+    const other = "b".repeat(40);
+    const checker = { check: async () => ({ checked: true, currentCommit: "1".repeat(40), remoteCommit: other, commitsBehind: 1, updateAvailable: true }) };
+    const repo = new FileSelfUpdateJobRepository();
+    const updater = new ScriptSelfUpdater(fakeQueue(), repo, checker as never);
+
+    await expect(updater.start(FULL_SHA)).rejects.toMatchObject({ status: 409 });
+    expect(mockedSpawn).not.toHaveBeenCalled();
+    expect(await repo.list()).toHaveLength(0);
   });
 
   it("análise estática: nenhum hook de boot escreve no Docker", () => {

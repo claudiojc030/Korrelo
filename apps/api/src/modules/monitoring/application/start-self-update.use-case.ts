@@ -5,7 +5,7 @@ import { SELF_UPDATER, type SelfUpdater } from "../domain/self-updater";
 export class StartSelfUpdateUseCase {
   constructor(@Inject(SELF_UPDATER) private readonly updater: SelfUpdater) {}
 
-  async execute() {
-    return this.updater.start();
+  async execute(targetSha?: string) {
+    return this.updater.start(targetSha);
   }
 }

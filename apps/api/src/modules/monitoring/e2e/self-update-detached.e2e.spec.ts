@@ -49,6 +49,7 @@ describe("self-update desacoplado (Wave 3)", () => {
   let repoDir: string;
   let previousStateDir: string | undefined;
   let previousRepoDir: string | undefined;
+  const FULL_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "korrelo-su-"));
@@ -87,7 +88,7 @@ describe("self-update desacoplado (Wave 3)", () => {
   it("1) o start devolve o jobId na hora (sem esperar o rollout)", async () => {
     const updater = makeUpdater();
     const startedAt = Date.now();
-    const result = await updater.start();
+    const result = await updater.start(FULL_SHA);
     const elapsed = Date.now() - startedAt;
 
     // Responde com o id do job (a UI passa a acompanhar por polling).
@@ -100,7 +101,7 @@ describe("self-update desacoplado (Wave 3)", () => {
   it("1b) o job é persistido antes do runner começar", async () => {
     const repo = new FileSelfUpdateJobRepository();
     const updater = new ScriptSelfUpdater(fakeQueue(), repo);
-    const result = await updater.start();
+    const result = await updater.start(FULL_SHA);
 
     const jobs = await repo.list();
     expect(jobs).toHaveLength(1);
@@ -222,7 +223,7 @@ describe("self-update desacoplado (Wave 3)", () => {
     };
     await repo.save(job);
 
-    const result = await updater.start();
+    const result = await updater.start(FULL_SHA);
     expect(result.alreadyRunning).toBe(true);
     expect(result.jobId).toBe("upd-1");
   });

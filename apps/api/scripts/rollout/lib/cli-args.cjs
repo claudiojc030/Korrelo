@@ -21,7 +21,7 @@
  *                       vir pela env KORRELO_SELF_UPDATE_JOB_FILE.
  */
 
-const ALLOWED_FLAGS = ["--plan", "--apply", "--repo-root", "--job-file"];
+const ALLOWED_FLAGS = ["--plan", "--apply", "--repo-root", "--job-file", "--target-sha"];
 
 const USAGE = "uso: rollout.cjs [--plan | --apply] [--repo-root <path>]";
 
@@ -48,6 +48,25 @@ function parseArgs(argv = []) {
 
     if (arg === "--apply") {
       sawApply = true;
+      continue;
+    }
+
+    if (arg === "--target-sha") {
+      const value = argv[index + 1];
+      if (value === undefined || value === null || String(value).trim() === "" || String(value).startsWith("--")) {
+        throw new Error("--target-sha requer um SHA completo de 40 caracteres hexadecimais");
+      }
+      parsed.targetSha = String(value).trim().toLowerCase();
+      index += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--target-sha=")) {
+      const value = arg.slice("--target-sha=".length).trim();
+      if (!value) {
+        throw new Error("--target-sha requer um SHA completo de 40 caracteres hexadecimais");
+      }
+      parsed.targetSha = value.toLowerCase();
       continue;
     }
 
@@ -98,6 +117,10 @@ function parseArgs(argv = []) {
     throw new Error(
       `argumento inválido: ${arg}. Argumentos aceitos: ${ALLOWED_FLAGS.join(", ")}. ${USAGE}`,
     );
+  }
+
+  if (parsed.targetSha && !/^[0-9a-f]{40}$/.test(parsed.targetSha)) {
+    throw new Error("--target-sha inválido: esperado SHA completo de 40 caracteres hexadecimais");
   }
 
   if (sawPlan && sawApply) {

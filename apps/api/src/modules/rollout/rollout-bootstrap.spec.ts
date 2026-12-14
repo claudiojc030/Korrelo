@@ -308,6 +308,7 @@ describe("rollout - bootstrap do primeiro rollout (executor externo -> alvo real
         coreDbPath,
         coreEnvPath,
         coreBackupDir: path.join(tmpDir, "backups"),
+        targetSha: repos.newSha,
         projects: [{ name: "korrelo-mesatta-8452004c" }],
         pm2Apps: ["korrelo-api", "korrelo-web"],
         apiHealthUrl: "http://127.0.0.1:3001/health",
@@ -419,13 +420,26 @@ describe("rollout - bootstrap do primeiro rollout (executor externo -> alvo real
       expect(result.state.executorCommit).toBe(repos.newSha);
       expect(result.state.targetRepoRoot).toBe(repos.target);
 
-      // NENHUM pull no executor: todo comando git de escrita aponta para o ALVO.
+      // NENHUM pull de branch móvel: busca e avança para o SHA EXATO
+      // autorizado, sempre no ALVO (nunca no executor).
       const pulls = calls.filter((call) => call.command === "git" && call.args.includes("pull"));
-      expect(pulls.length).toBe(1);
-      expect(pulls[0].args).toEqual(["-C", repos.target, "pull", "--ff-only", "origin", "main"]);
+      expect(pulls).toHaveLength(0);
+      const fetches = calls.filter((call) => call.command === "git" && call.args.includes("fetch"));
+      expect(fetches).toHaveLength(1);
+      expect(fetches[0].args).toEqual(["-C", repos.target, "fetch", "--no-tags", "origin", repos.newSha]);
+      const merges = calls.filter((call) => call.command === "git" && call.args.includes("merge"));
+      expect(merges).toHaveLength(1);
+      expect(merges[0].args).toEqual([
+        "-C",
+        repos.target,
+        "merge",
+        "--ff-only",
+        "--no-edit",
+        repos.newSha,
+      ]);
       for (const call of calls) {
         if (call.command !== "git") continue;
-        if (call.args.includes("pull") || call.args.includes("checkout")) {
+        if (call.args.includes("fetch") || call.args.includes("merge") || call.args.includes("checkout")) {
           expect(gitTarget(call)).toBe(repos.target);
         }
       }
@@ -567,7 +581,7 @@ describe("rollout - bootstrap do primeiro rollout (executor externo -> alvo real
       const diverged = git(["rev-parse", "HEAD"], repos.origin).trim();
       git(["fetch", "origin", "+diverged:refs/remotes/origin/main"], repos.target);
 
-      const config = makeConfig(repos);
+      const config = { ...makeConfig(repos), targetSha: diverged };
       const calls: Call[] = [];
       const run = makeRunner(calls);
 
@@ -613,16 +627,34 @@ describe("rollout - bootstrap do primeiro rollout (executor externo -> alvo real
       expect(calls.some((call) => call.command === "git" && call.args.includes("pull"))).toBe(false);
     });
 
-    it("CLI real: --repo-root aponta para o ALVO e a config vem do EXECUTOR", () => {
+    it("CLI real: --repo-root aponta para o ALVO e usa a config local da instalação", () => {
       const repos = createRepos();
       const home = path.join(tmpDir, "home");
       fs.mkdirSync(home, { recursive: true });
+      const localConfig = path.join(home, "install-config.json");
+      fs.writeFileSync(
+        localConfig,
+        JSON.stringify({
+          version: 1,
+          protectedContainers: ["container-a", "container-b"],
+          healthChecks: [],
+          pm2Apps: ["korrelo-api", "korrelo-web"],
+          apiHealthUrl: "http://127.0.0.1:3001/health",
+          webHealthUrl: "http://127.0.0.1:3000/",
+        }),
+      );
+      if (process.platform !== "win32") fs.chmodSync(localConfig, 0o600);
 
-      // O executor é o próprio repositório do Korrelo (que tem o
-      // rollout.config.json novo); o alvo é o checkout antigo.
+      // O executor é o próprio repositório do Korrelo; o alvo é o checkout
+      // antigo. A configuração particular vem do arquivo local fora do Git.
       const result = spawnSync(process.execPath, [CLI_PATH, "--repo-root", repos.target, "--plan"], {
         encoding: "utf-8",
-        env: { ...process.env, HOME: home, USERPROFILE: home },
+        env: {
+          ...process.env,
+          KORRELO_INSTALL_CONFIG: localConfig,
+          HOME: home,
+          USERPROFILE: home,
+        },
       });
       const out = `${result.stdout}${result.stderr}`;
 
@@ -632,10 +664,10 @@ describe("rollout - bootstrap do primeiro rollout (executor externo -> alvo real
       expect(out).toContain(`commit atual do alvo: ${repos.oldSha}`);
       expect(out).toContain(`candidato (origin/main): ${repos.newSha}`);
       expect(out).toContain("branch alvo:          main");
-      // E a config dos projetos é a do EXECUTOR (o alvo não tem
-      // rollout.config.json - ele está num commit antigo).
-      expect(out).toContain("korrelo-mesatta-8452004c");
-      expect(out).toContain("korrelo-evolution-api-whatsapp-f848a858");
+      expect(out).toContain("container-a");
+      expect(out).toContain("container-b");
+      expect(out.toLowerCase()).not.toContain("mesatta");
+      expect(out.toLowerCase()).not.toContain("evolution");
       // Nada foi escrito.
       expect(fs.existsSync(path.join(home, ".korrelo"))).toBe(false);
     });

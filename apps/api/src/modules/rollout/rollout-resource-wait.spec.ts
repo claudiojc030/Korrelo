@@ -89,6 +89,7 @@ describe("rollout - cooldown de recursos e rollback preservando a branch", () =>
       pm2Apps: ["korrelo-api", "korrelo-web"],
       apiHealthUrl: "http://127.0.0.1:3001/health",
       webHealthUrl: "http://127.0.0.1:3000/",
+      targetSha: "2222222222222222222222222222222222222222",
       lockPath: path.join(tmpDir, "self-update.lock"),
       workerLockPath: path.join(tmpDir, "deploy-worker.lock"),
       drainFilePath: path.join(tmpDir, "worker-drain"),
@@ -110,7 +111,7 @@ describe("rollout - cooldown de recursos e rollback preservando a branch", () =>
     let installDone = false;
     let checkoutDone = false;
     // O HEAD do checkout alvo: avança no pull e volta no reset.
-    let head = "c1c1c1c";
+    let head = "1111111111111111111111111111111111111111";
     return async (
       command: string,
       args: string[] = [],
@@ -165,12 +166,12 @@ describe("rollout - cooldown de recursos e rollback preservando a branch", () =>
           head = gitArgs[gitArgs.length - 1] ?? head;
           return { code: 0, stdout: "", stderr: "" };
         }
-        if (gitArgs[0] === "pull") {
-          head = "c2c2c2c";
+        if (gitArgs[0] === "merge") {
+          head = gitArgs[gitArgs.length - 1] ?? head;
           return { code: 0, stdout: "", stderr: "" };
         }
         if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--abbrev-ref") return { code: 0, stdout: "main\n", stderr: "" };
-        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--verify") return { code: 0, stdout: "c2c2c2c\n", stderr: "" };
+        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--verify") return { code: 0, stdout: "2222222222222222222222222222222222222222\n", stderr: "" };
         if (gitArgs[0] === "rev-parse") return { code: 0, stdout: `${head}\n`, stderr: "" };
         return { code: 0, stdout: "", stderr: "" };
       }
@@ -467,7 +468,7 @@ describe("rollout - cooldown de recursos e rollback preservando a branch", () =>
     expect(checkout).toBeDefined();
     const reset = calls.find((call) => call.command === "git" && call.args.includes("reset"));
     expect(reset).toBeDefined();
-    expect(reset?.args[reset.args.length - 1]).toBe("c1c1c1c");
+    expect(reset?.args[reset.args.length - 1]).toBe("1111111111111111111111111111111111111111");
   });
 
   it("14) RECOVERY_DEFERRED preserva a branch (nunca detached)", async () => {
@@ -481,7 +482,7 @@ describe("rollout - cooldown de recursos e rollback preservando a branch", () =>
     expect(result.state.rollback?.deferred).toBe(true);
     expect(result.state.rollback?.status).toBe("RECOVERY_DEFERRED");
     expect(result.state.rollback?.git?.branch).toBe("main");
-    expect(result.state.rollback?.git?.commit).toBe("c1c1c1c");
+    expect(result.state.rollback?.git?.commit).toBe("1111111111111111111111111111111111111111");
     expect(result.state.rollback?.reason).toContain("Core em execução permaneceu na versão anterior");
   });
 
@@ -503,7 +504,7 @@ describe("rollout - cooldown de recursos e rollback preservando a branch", () =>
 
     expect(result.state.rollback?.status).toBe("RECOVERY_REQUIRED");
     expect(result.state.rollback?.git?.branch).toBe("main");
-    expect(result.state.rollback?.git?.commit).toBe("c1c1c1c");
+    expect(result.state.rollback?.git?.commit).toBe("1111111111111111111111111111111111111111");
   });
 
   it("16) o rollout bem-sucedido preserva a branch e vai ao commit candidato", async () => {
@@ -516,7 +517,7 @@ describe("rollout - cooldown de recursos e rollback preservando a branch", () =>
 
     expect(result.ok).toBe(true);
     expect(result.state.finalGitState?.branch).toBe("main");
-    expect(result.state.finalGitState?.commit).toBe("c2c2c2c");
+    expect(result.state.finalGitState?.commit).toBe("2222222222222222222222222222222222222222");
     // E a verificação final roda no sucesso.
     const stages = result.stages as { id: string; status: string }[];
     expect(stages.find((stage) => stage.id === "git-verify")?.status).toBe("ok");
@@ -575,8 +576,8 @@ describe("rollout - cooldown de recursos e rollback preservando a branch", () =>
     const result = await runRollout({ config, run, readResources: reader([{ load1: 0.32 }]) });
 
     expect(result.ok).toBe(true);
-    expect(result.state.previousCommit).toBe("c1c1c1c");
-    expect(result.state.candidateCommit).toBe("c2c2c2c");
+    expect(result.state.previousCommit).toBe("1111111111111111111111111111111111111111");
+    expect(result.state.candidateCommit).toBe("2222222222222222222222222222222222222222");
     expect(result.state.previousBranch).toBe("main");
   });
 

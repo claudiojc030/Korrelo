@@ -34,6 +34,7 @@ function parseArgs(argv) {
     pidFile: null,
     logFile: null,
     jobFile: null,
+    targetSha: null,
     cwd: process.cwd(),
     command: null,
     args: [],
@@ -54,6 +55,16 @@ function parseArgs(argv) {
     if (arg === "--job-file") {
       options.jobFile = argv[index + 1];
       index += 2;
+      continue;
+    }
+    if (arg === "--target-sha") {
+      options.targetSha = argv[index + 1];
+      index += 2;
+      continue;
+    }
+    if (arg.startsWith("--target-sha=")) {
+      options.targetSha = arg.slice("--target-sha=".length);
+      index += 1;
       continue;
     }
     if (arg === "--cwd") {
@@ -93,9 +104,11 @@ function main() {
     stdio,
     // O arquivo do job vai por env: o rollout (e não a API) é quem persiste
     // o progresso e o resultado final - a API pode reiniciar no meio.
-    env: options.jobFile
-      ? { ...process.env, KORRELO_SELF_UPDATE_JOB_FILE: options.jobFile }
-      : process.env,
+    env: {
+      ...process.env,
+      ...(options.jobFile ? { KORRELO_SELF_UPDATE_JOB_FILE: options.jobFile } : {}),
+      ...(options.targetSha ? { KORRELO_AUTHORIZED_SHA: options.targetSha } : {}),
+    },
   });
 
   // O PID do processo real (o que fica desacoplado).

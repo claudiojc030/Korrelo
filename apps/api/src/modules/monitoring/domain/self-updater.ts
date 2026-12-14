@@ -16,6 +16,7 @@ export interface SelfUpdateStatus {
   currentStage?: string | null;
   previousCommit?: string | null;
   candidateCommit?: string | null;
+  authorizedCommit?: string | null;
   previousBranch?: string | null;
   recoveryStatus?: string | null;
   /** true quando o runner foi interrompido (processo morto). */
@@ -49,7 +50,7 @@ export interface SelfUpdateStatus {
 
 export interface SelfUpdater {
   /** Inicia o update num processo DESACOPLADO e volta rápido. */
-  start(): Promise<{ alreadyRunning: boolean; jobId: string; status: string }>;
+  start(targetSha?: string): Promise<{ alreadyRunning: boolean; jobId: string; status: string }>;
   getStatus(): Promise<SelfUpdateStatus>;
   getJob(id: string): Promise<SelfUpdateJob | null>;
   getJobLog(id: string): Promise<string>;

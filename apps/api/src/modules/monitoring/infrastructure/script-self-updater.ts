@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from "@nestjs/common";
+import { BadRequestException, ConflictException, Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -14,6 +14,20 @@ import { formatDirtyWorkingTreeMessage, inspectWorkingTree } from "../../../infr
 import { sanitizeSelfUpdateLog } from "./self-update-log-sanitizer";
 import { DeployQueueService } from "../../projects/infrastructure/deploy-queue.service";
 import { FileSelfUpdateJobRepository } from "./file-self-update-job.repository";
+import { UPDATE_CHECKER, type UpdateChecker } from "../domain/update-checker";
+
+const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+
+function requireFullSha(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new BadRequestException(`${label}: SHA completo de 40 caracteres hexadecimais é obrigatório`);
+  }
+  const sha = value.trim().toLowerCase();
+  if (!FULL_SHA_RE.test(sha)) {
+    throw new BadRequestException(`${label}: SHA inválido (esperado 40 caracteres hexadecimais)`);
+  }
+  return sha;
+}
 
 const STEP_MARKER = "__KORRELO_UPDATE_STEP__";
 const DONE_MARKER = "__KORRELO_UPDATE_DONE__";
@@ -147,6 +161,7 @@ export class ScriptSelfUpdater implements SelfUpdater {
   constructor(
     private readonly deployQueue: DeployQueueService,
     @Inject(SELF_UPDATE_JOB_REPOSITORY) private readonly jobs: SelfUpdateJobRepository,
+    @Optional() @Inject(UPDATE_CHECKER) private readonly updateChecker?: UpdateChecker,
   ) {}
 
   private get stateDir(): string {
@@ -173,10 +188,44 @@ export class ScriptSelfUpdater implements SelfUpdater {
     return path.join(this.repoDir, "apps", "api", "scripts", "self-update", "launch-detached.cjs");
   }
 
-  async start(): Promise<{ alreadyRunning: boolean; jobId: string; status: string }> {
+  async start(targetSha?: string): Promise<{ alreadyRunning: boolean; jobId: string; status: string }> {
     const current = await this.getCurrentJob();
     if (current && this.isJobActive(current)) {
       return { alreadyRunning: true, jobId: current.id, status: current.status };
+    }
+
+    // ------------------------------------------------------------------
+    // 0. SHA autorizado: o servidor resolve o candidato remoto ATUAL e
+    //    confirma o SHA apresentado. O frontend nunca escolhe um commit
+    //    arbitrário; se a branch remota avançou, exige nova confirmação.
+    // ------------------------------------------------------------------
+    let authorizedCommit: string;
+    if (this.updateChecker) {
+      let status: Awaited<ReturnType<UpdateChecker["check"]>>;
+      try {
+        status = await this.updateChecker.check();
+      } catch {
+        throw new ConflictException(
+          "Não foi possível resolver o candidato remoto atual; atualização recusada.",
+        );
+      }
+      if (!status.checked || !status.remoteCommit) {
+        throw new ConflictException(
+          "Não foi possível resolver o candidato remoto atual; atualização recusada.",
+        );
+      }
+      const remote = requireFullSha(status.remoteCommit, "Candidato remoto");
+      if (targetSha !== undefined && targetSha !== null) {
+        const requested = requireFullSha(targetSha, "SHA autorizado");
+        if (requested !== remote) {
+          throw new ConflictException(
+            "O candidato remoto mudou desde a apresentação. Recarregue o status e confirme o novo SHA.",
+          );
+        }
+      }
+      authorizedCommit = remote;
+    } else {
+      authorizedCommit = requireFullSha(targetSha, "SHA autorizado");
     }
 
     // ------------------------------------------------------------------
@@ -205,7 +254,13 @@ export class ScriptSelfUpdater implements SelfUpdater {
     // realmente segura o update). Se o runner morrer, o drain é órfão e o
     // worker volta a aceitar jobs (sem esperar o TTL).
     // ------------------------------------------------------------------
-    const job = createSelfUpdateJob(this.newJobId());
+    const job: SelfUpdateJob = {
+      ...createSelfUpdateJob(this.newJobId()),
+      authorizedCommit,
+      candidateCommit: authorizedCommit,
+    };
+    // Persistido ANTES de drenar/spawnar: o runner e qualquer recuperação
+    // posterior leem o SHA exato autorizado do job.
     await this.jobs.save(job);
 
     const scriptPath = path.join(this.repoDir, "scripts", "self-update.sh");
@@ -224,7 +279,7 @@ export class ScriptSelfUpdater implements SelfUpdater {
     // entre elas) não são instaladas - o build do Core quebra sem "tsc". O
     // rollout usa `npm ci --include=dev` (a flag vence o omit=dev), mas o
     // NODE_ENV é limpo aqui para não vazar para outros passos.
-    const updateEnv = { ...process.env };
+    const updateEnv: NodeJS.ProcessEnv = { ...process.env, KORRELO_AUTHORIZED_SHA: authorizedCommit };
     delete updateEnv.NODE_ENV;
 
     // O launcher faz o DOUBLE FORK: o rollout é re-parentado para o init e
@@ -239,11 +294,15 @@ export class ScriptSelfUpdater implements SelfUpdater {
         logFile,
         "--job-file",
         jobRepo.jobPath(job.id),
+        "--target-sha",
+        authorizedCommit,
         "--cwd",
         this.repoDir,
         "--",
         "bash",
         scriptPath,
+        "--target-sha",
+        authorizedCommit,
       ],
       {
         cwd: this.repoDir,
@@ -394,6 +453,7 @@ export class ScriptSelfUpdater implements SelfUpdater {
       currentStage: job.currentStage ?? parsed.label ?? null,
       previousCommit: job.previousCommit,
       candidateCommit: job.candidateCommit,
+      authorizedCommit: job.authorizedCommit ?? null,
       previousBranch: job.previousBranch,
       recoveryStatus: job.recoveryStatus,
       interrupted: job.status === "interrupted",

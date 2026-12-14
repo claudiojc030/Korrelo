@@ -89,6 +89,7 @@ describe("rollout - rollback resource-safe e npm ci", () => {
       pm2Apps: ["korrelo-api", "korrelo-web"],
       apiHealthUrl: "http://127.0.0.1:3001/health",
       webHealthUrl: "http://127.0.0.1:3000/",
+      targetSha: "2222222222222222222222222222222222222222",
       lockPath: path.join(tmpDir, "self-update.lock"),
       workerLockPath: path.join(tmpDir, "deploy-worker.lock"),
       drainFilePath: path.join(tmpDir, "worker-drain"),
@@ -108,6 +109,7 @@ describe("rollout - rollback resource-safe e npm ci", () => {
     // rollout e volta a funcionar na fase do rollback (2o restart).
     let pm2Restarts = 0;
     let installDone = false;
+    let head = "1111111111111111111111111111111111111111";
     return async (
       command: string,
       args: string[] = [],
@@ -141,9 +143,14 @@ describe("rollout - rollback resource-safe e npm ci", () => {
         }
         if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--is-inside-work-tree") return { code: 0, stdout: "true\n", stderr: "" };
         if (gitArgs[0] === "branch" && gitArgs[1] === "--show-current") return { code: 0, stdout: "main\n", stderr: "" };
+        if (gitArgs[0] === "checkout") return { code: 0, stdout: "", stderr: "" };
+        if (gitArgs[0] === "reset") { head = gitArgs[gitArgs.length - 1] ?? head; return { code: 0, stdout: "", stderr: "" }; }
+        if (gitArgs[0] === "checkout") return { code: 0, stdout: "", stderr: "" };
+        if (gitArgs[0] === "reset") { head = gitArgs[gitArgs.length - 1] ?? head; return { code: 0, stdout: "", stderr: "" }; }
         if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--abbrev-ref") return { code: 0, stdout: "main\n", stderr: "" };
-        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--verify") return { code: 0, stdout: "c2c2c2c\n", stderr: "" };
-        if (gitArgs[0] === "rev-parse") return { code: 0, stdout: "c1c1c1c\n", stderr: "" };
+        if (gitArgs[0] === "merge") { head = gitArgs[gitArgs.length - 1] ?? head; return { code: 0, stdout: "", stderr: "" }; }
+        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--verify") return { code: 0, stdout: "2222222222222222222222222222222222222222\n", stderr: "" };
+        if (gitArgs[0] === "rev-parse") return { code: 0, stdout: `${head}\n`, stderr: "" };
         return { code: 0, stdout: "", stderr: "" };
       }
 

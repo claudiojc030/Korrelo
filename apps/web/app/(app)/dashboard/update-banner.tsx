@@ -14,20 +14,16 @@ interface UpdateStatus {
   updateAvailable: boolean;
 }
 
-const UPDATE_COMMAND = `cd korrelo && git pull && npm install && \\
-npm run build --workspace=packages/shared-types && \\
-npm run build --workspace=apps/api && \\
-npm run build --workspace=apps/web && \\
-cp -r apps/web/.next/static apps/web/.next/standalone/apps/web/.next/static && \\
-(cd apps/api && npx prisma migrate deploy) && \\
-pm2 restart ecosystem.config.js`;
-
 export function UpdateBanner({ status }: { status: UpdateStatus }) {
   const { t } = useTranslation();
   const { show } = useSelfUpdateModal();
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  const sha = status.remoteCommit ?? "";
+  // O comando manual também passa pelo executor seguro (lock, drain, backup,
+  // resource-guard, validações e SHA exato). Nunca ensinar `git pull` direto.
+  const updateCommand = `cd korrelo && bash scripts/rollout-korrelo.sh --apply --target-sha ${sha}`;
 
   if (!status.updateAvailable) {
     return null;
@@ -35,7 +31,7 @@ export function UpdateBanner({ status }: { status: UpdateStatus }) {
 
   async function handleCopy() {
     try {
-      await navigator.clipboard.writeText(UPDATE_COMMAND);
+      await navigator.clipboard.writeText(updateCommand);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
@@ -51,8 +47,18 @@ export function UpdateBanner({ status }: { status: UpdateStatus }) {
       // Wave 3: o POST dispara o update num processo DESACOPLADO e volta
       // na hora (com o id do job). Não fica esperando o rollout terminar -
       // se ficasse esperando, o restart da API cortaria a requisição.
-      const res = await apiFetch("/monitoring/self-update", { method: "POST" });
+      const res = await apiFetch("/monitoring/self-update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetSha: status.remoteCommit }),
+      });
       if (!res.ok) {
+        if (res.status === 409) {
+          // Candidato remoto mudou desde a apresentação: exige nova
+          // confirmação com o SHA atualizado, nunca troca silenciosa.
+          window.location.reload();
+          return;
+        }
         setStartError(t.dashboard.updateStartFailed);
         return;
       }
@@ -104,7 +110,7 @@ export function UpdateBanner({ status }: { status: UpdateStatus }) {
           <p className="mb-1.5 text-[12px] text-muted-foreground">{t.dashboard.runViaSsh}</p>
           <div className="relative">
             <pre className="overflow-x-auto rounded-lg bg-background p-3 font-mono text-[12px] leading-relaxed text-foreground">
-              {UPDATE_COMMAND}
+              {updateCommand}
             </pre>
             <button
               onClick={handleCopy}
