@@ -1442,6 +1442,7 @@ async function executeRollout({
           run,
           log,
           previousCommit: state.previousCommit,
+          candidateCommit: state.candidateCommit,
           nice: niceAvailable,
           ionice: ioniceAvailable,
           niceLevel: thresholds.niceLevel,
@@ -1523,11 +1524,57 @@ async function executeRollout({
  *
  * Swap nunca justifica: a produção Docker tem prioridade sobre o Core.
  */
+/**
+ * Restauração rápida: só é permitida quando os artefatos que NÃO foram
+ * capturados (web/.next) e as dependências/Prisma não mudaram entre os dois
+ * commits. A API e o shared-types voltam do snapshot por cópia.
+ */
+async function canFastArtifactRollback({
+  targetRepoRoot,
+  previousCommit,
+  candidateCommit,
+  artifactSnapshot,
+  run,
+}) {
+  if (!previousCommit || !candidateCommit) return { ok: false, reason: "commits desconhecidos" };
+  const names = new Set((artifactSnapshot?.captured ?? []).map((item) => item.name));
+  if (!names.has("api-dist") || !names.has("shared-types-dist")) {
+    return { ok: false, reason: "snapshot de artefatos incompleto" };
+  }
+  const diff = await run(
+    "git",
+    [
+      "-C",
+      targetRepoRoot,
+      "diff",
+      "--name-only",
+      `${previousCommit}..${candidateCommit}`,
+      "--",
+      "packages/shared-types",
+      "apps/web",
+      "package.json",
+      "package-lock.json",
+      "apps/api/package.json",
+      "apps/web/package.json",
+      "packages/shared-types/package.json",
+      "apps/api/prisma",
+    ],
+    { timeoutMs: 15_000 },
+  );
+  if (diff.code !== 0) return { ok: false, reason: "não foi possível comparar os commits" };
+  const changed = diff.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (changed.length > 0) {
+    return { ok: false, reason: `web/shared/dependências/Prisma mudaram: ${changed.join(", ")}` };
+  }
+  return { ok: true, reason: null };
+}
+
 async function rollbackCore({
   config,
   run,
   log = () => {},
   previousCommit,
+  candidateCommit = null,
   nice = false,
   ionice = false,
   niceLevel = 10,
@@ -1557,6 +1604,93 @@ async function rollbackCore({
       readHostResources({ ...opts, provider: resourceProvider ?? realResourceProvider, thresholds })
     );
   const steps = [];
+
+  // 0) Caminho rápido: se o snapshot contém API + shared-types e
+  // web/dependências/Prisma não mudaram, restaura por CÓPIA, sem build.
+  const fast = await canFastArtifactRollback({
+    targetRepoRoot,
+    previousCommit,
+    candidateCommit,
+    artifactSnapshot,
+    run,
+  });
+  if (fast.ok) {
+    const gitRestore = await restoreTargetGitState({
+      targetRepoRoot,
+      previousBranch,
+      previousCommit,
+      allowedPaths,
+      run,
+    });
+    steps.push({ step: "restore-git", code: gitRestore.ok ? 0 : 1, detail: gitRestore.reason ?? null });
+    if (!gitRestore.ok) {
+      return {
+        ok: false,
+        critical: true,
+        status: "RECOVERY_REQUIRED",
+        recoveryRequired: true,
+        reason: `restauração rápida: Git do alvo não pôde ser restaurado: ${gitRestore.reason}`,
+        git: gitRestore,
+        steps,
+      };
+    }
+
+    const restore = restoreArtifacts({ snapshot: artifactSnapshot, targetRepoRoot });
+    steps.push({ step: "restore-artifacts", code: restore.code, detail: restore.detail });
+    if (restore.code !== 0) {
+      return {
+        ok: false,
+        critical: true,
+        status: "RECOVERY_REQUIRED",
+        recoveryRequired: true,
+        reason: `restauração rápida: artefatos anteriores não puderam ser restaurados: ${restore.detail}`,
+        git: gitRestore,
+        steps,
+      };
+    }
+
+    const pm2 = await run("pm2", ["restart", ...config.pm2Apps], {
+      cwd: targetRepoRoot,
+      timeoutMs: 120_000,
+    });
+    steps.push({ step: "pm2-restart-core", code: pm2.code });
+    if (pm2.code !== 0) {
+      return {
+        ok: false,
+        critical: true,
+        status: "RECOVERY_REQUIRED",
+        recoveryRequired: true,
+        reason: "restauração rápida: pm2 restart falhou",
+        git: gitRestore,
+        steps,
+      };
+    }
+
+    const health = await waitForHealthyEndpoint({
+      url: config.apiHealthUrl,
+      label: "rollback-fast-health: API",
+      run,
+      log,
+      config: healthSettings,
+      sleep,
+    });
+    steps.push({ step: "health-api", code: health.ok ? 0 : 1, detail: health.reason ?? null });
+    if (!health.ok) {
+      return {
+        ok: false,
+        critical: true,
+        status: "RECOVERY_REQUIRED",
+        recoveryRequired: true,
+        reason: `restauração rápida: health da API falhou (${health.reason})`,
+        git: gitRestore,
+        steps,
+      };
+    }
+
+    log("[rollout] rollback rápido concluído por restauração de artefatos (sem rebuild)");
+    return { ok: true, reason: null, git: gitRestore, steps, fastArtifactRestore: true };
+  }
+  log(`[rollout] rollback rápido indisponível: ${fast.reason}`);
 
   /**
    * Recuperação adiada: sem build, sem restart de PM2 - mas o Git do alvo
@@ -1739,6 +1873,7 @@ module.exports = {
   planRollout,
   executeRollout,
   rollbackCore,
+  canFastArtifactRollback,
   listMigrations,
   defaultConfig,
 };

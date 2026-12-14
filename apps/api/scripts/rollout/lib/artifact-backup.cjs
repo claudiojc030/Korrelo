@@ -10,8 +10,9 @@
  *
  * Estratégia escolhida:
  * - antes do install/build, copiar (NÃO mover) os artefatos do Core que o
- *   processo em execução lê do disco. Só a API (`apps/api/dist`) entra: é
- *   pequena (poucos MB) e o custo de I/O é irrelevante;
+ *   processo em execução lê do disco. A API (`apps/api/dist`) e o
+ *   shared-types (`packages/shared-types/dist`) entram: são pequenos e o
+ *   custo de I/O é irrelevante;
  * - o bundle do web (`.next/standalone`) NÃO é copiado: pode passar de
  *   100 MB e a cópia pressiona o mesmo disco sob pressão (além de
  *   corrida com o servidor Next em execução, que lê esses arquivos por
@@ -30,6 +31,7 @@ const path = require("node:path");
 /** Artefatos do Core capturados antes do install/build. */
 const ARTIFACTS = [
   { name: "api-dist", rel: path.join("apps", "api", "dist") },
+  { name: "shared-types-dist", rel: path.join("packages", "shared-types", "dist") },
 ];
 
 /** Tamanho (bytes) de um diretório, com limite de arquivos percorridos. */
