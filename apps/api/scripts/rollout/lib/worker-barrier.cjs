@@ -1,10 +1,10 @@
 "use strict";
 
 /**
- * Barreira de sincronização com o WorkerLock do Core.
+ * Barreira de sincronização com o WorkerLock do Core e drain do rollout.
  *
- * O Core (inclusive b2ba0ed) usa `deploy-worker.lock` com criação O_EXCL.
- * O updater adquire ESSE MESMO arquivo antes de criar o drain:
+ * O Core usa `deploy-worker.lock` com criação O_EXCL. O updater adquire ESSE
+ * MESMO arquivo antes de criar/adotar o drain:
  *
  *   1. se um worker está rodando, ele mantém o lock e a aquisição falha;
  *   2. quando o updater possui o lock, nenhum worker consegue iniciar;
@@ -12,8 +12,8 @@
  *   4. o lock é mantido até o Core novo subir; depois o drain continua
  *      bloqueando até a validação final.
  *
- * O lock é considerado órfão pelo Core se o PID morrer ou se o mtime ficar
- * velho. Por isso o updater renova o mtime enquanto estiver vivo.
+ * Processo VIVO nunca perde o lock por idade do mtime. Lock ilegível, PID
+ * inválido/desconhecido ou propriedade ambígua é fail-closed: não removemos.
  */
 
 const fs = require("node:fs");
@@ -38,6 +38,66 @@ function readLock(lockPath) {
   } catch {
     return null;
   }
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+/** missing | live | dead | invalid */
+function inspectLock(lockPath) {
+  if (!fs.existsSync(lockPath)) return { state: "missing", pid: null };
+  try {
+    const raw = JSON.parse(fs.readFileSync(lockPath, "utf-8"));
+    const pid = Number(raw?.pid);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return { state: "invalid", pid: null };
+    return { state: isProcessAlive(pid) ? "live" : "dead", pid };
+  } catch {
+    return { state: "invalid", pid: null };
+  }
+}
+
+/**
+ * Remove um lock comprovadamente morto por rename + reverificação.
+ * Se o dono reaparecer/ficar ambíguo, restaura e não destrói.
+ */
+function removeDeadLock(lockPath) {
+  const before = inspectLock(lockPath);
+  if (before.state !== "dead") return false;
+
+  const quarantine = `${lockPath}.stale-${process.pid}-${Date.now()}`;
+  try {
+    fs.renameSync(lockPath, quarantine);
+  } catch {
+    return false;
+  }
+
+  const moved = inspectLock(quarantine);
+  if (moved.state === "dead") {
+    try {
+      fs.rmSync(quarantine, { force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // O conteúdo mudou entre a leitura e o rename: não destruir. Tenta
+  // devolver ao caminho original; se outro lock já foi criado, preserva o
+  // arquivo em quarentena e falha fechado.
+  try {
+    if (!fs.existsSync(lockPath)) fs.linkSync(quarantine, lockPath);
+    fs.rmSync(quarantine, { force: true });
+  } catch {
+    /* fica em quarentena para inspeção manual */
+  }
+  return false;
 }
 
 /**
@@ -109,18 +169,19 @@ async function acquireWorkerBarrier({
           release: () => false,
         };
       }
-      lastOwner = readLock(lockPath);
-      if (lastOwner?.pid && lastOwner.pid !== process.pid) {
-        try {
-          process.kill(lastOwner.pid, 0);
-        } catch (probeError) {
-          if (probeError?.code !== "EPERM") {
-            // Dono morto: não remover por conta própria. O Core fará a
-            // limpeza segura quando o worker tentar adquirir novamente.
-            await sleep(Math.min(retryMs, 250));
-            continue;
-          }
-        }
+
+      const owner = inspectLock(lockPath);
+      lastOwner = owner;
+      if (owner.state === "dead") {
+        // Dono comprovadamente morto: limpeza segura, sem tocar em lock vivo.
+        removeDeadLock(lockPath);
+        continue;
+      }
+      if (owner.state === "invalid") {
+        // Não remover: propriedade/PID desconhecidos. Aguarda até o limite e
+        // falha fechado; recuperação é manual.
+        await sleep(retryMs);
+        continue;
       }
       await sleep(retryMs);
     }
@@ -128,9 +189,12 @@ async function acquireWorkerBarrier({
 
   return {
     ok: false,
-    reason: lastOwner?.pid
-      ? `worker ainda ativo (pid ${lastOwner.pid}); aguarde o job terminar`
-      : "não foi possível adquirir a barreira do worker dentro do limite",
+    reason:
+      lastOwner?.state === "live" && lastOwner.pid
+        ? `worker ainda ativo (pid ${lastOwner.pid}); aguarde o job terminar`
+        : lastOwner?.state === "invalid"
+          ? "lock do worker ilegível/propriedade ambígua; recuperação manual necessária"
+          : "não foi possível adquirir a barreira do worker dentro do limite",
     lockPath,
     release: () => false,
   };
@@ -171,10 +235,108 @@ function writeDrainAtomic(drainPath, payload, { overwrite = false } = {}) {
   }
 }
 
+function readDrain(drainPath) {
+  try {
+    if (!fs.existsSync(drainPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(drainPath, "utf-8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function ownerPidOf(record) {
+  if (record && typeof record.pidFile === "string" && record.pidFile) {
+    try {
+      const pid = Number(JSON.parse(fs.readFileSync(record.pidFile, "utf-8")).pid);
+      if (Number.isSafeInteger(pid) && pid > 0) return pid;
+    } catch {
+      /* usa pid direto */
+    }
+  }
+  const pid = Number(record?.pid);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+function inspectDrain(drainPath) {
+  if (!fs.existsSync(drainPath)) return { state: "missing", record: null };
+  const record = readDrain(drainPath);
+  if (!record) return { state: "invalid", record: null };
+  const ownerPid = ownerPidOf(record);
+  if (ownerPid && isProcessAlive(ownerPid)) {
+    return { state: "live", record, ownerPid };
+  }
+  if (record.expiresAt && Number(record.expiresAt) < Date.now()) {
+    return { state: "expired", record, ownerPid };
+  }
+  return { state: "unknown", record, ownerPid };
+}
+
+/**
+ * Cria o drain do rollout ou ADOTA o drain já criado pelo self-update da
+ * MESMA operação. Drain de outra operação, inválido ou com dono ambíguo não
+ * é sobrescrito nem removido.
+ */
+function acquireRolloutDrain({ drainPath, at = new Date().toISOString() } = {}) {
+  const before = inspectDrain(drainPath);
+  if (before.state === "missing") {
+    writeDrainAtomic(drainPath, {
+      at,
+      reason: "rollout",
+      owner: "rollout",
+      pid: process.pid,
+    });
+    return { ok: true, adopted: false, reason: null };
+  }
+
+  if (
+    before.state === "live" &&
+    before.record?.owner === "self-update" &&
+    before.ownerPid &&
+    isProcessAlive(before.ownerPid) &&
+    (!before.record.expiresAt || Number(before.record.expiresAt) >= Date.now())
+  ) {
+    return { ok: true, adopted: true, reason: "drain do self-update adotado" };
+  }
+
+  return {
+    ok: false,
+    adopted: false,
+    reason:
+      before.state === "invalid"
+        ? "worker-drain ilegível; recuperação manual necessária"
+        : "já existe um worker-drain de outra operação; não será sobrescrito",
+  };
+}
+
+/** Remove somente drain do próprio rollout ou o do self-update adotado. */
+function releaseRolloutDrain({ drainPath, adopted = false } = {}) {
+  const current = inspectDrain(drainPath);
+  if (current.state === "missing") return true;
+  if (current.state === "invalid") return false;
+  const own =
+    current.record?.owner === "rollout" && Number(current.record?.pid) === process.pid;
+  const adoptedSelfUpdate = adopted && current.record?.owner === "self-update";
+  if (!own && !adoptedSelfUpdate) return false;
+  try {
+    fs.rmSync(drainPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   DEFAULT_LOCK_DIR,
   defaultWorkerLockPath,
   readLock,
+  inspectLock,
+  removeDeadLock,
   acquireWorkerBarrier,
   writeDrainAtomic,
+  readDrain,
+  inspectDrain,
+  acquireRolloutDrain,
+  releaseRolloutDrain,
 };

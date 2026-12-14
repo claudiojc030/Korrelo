@@ -1,7 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { resolveWorkerRuntimePaths } from "./worker-paths";
 
 /**
  * Lock de worker em arquivo.
@@ -25,12 +25,11 @@ import * as path from "node:path";
  * - depende de O_EXCL ser atômico: vale em FS local (ext4/xfs/btrfs/APFS/NTFS).
  *   Em NFS/SMB o `wx` pode não ser atômico - não usar o Core com o SQLite
  *   em rede sem revisar isto.
- * - o timeout de lock órfão é heurístico: se um build legítimo passar do
- *   timeout, outra instância poderia tomar o lock. O padrão (30min) é maior
- *   que qualquer build plausível numa VPS pequena, e o heartbeat reduz o
- *   risco ainda mais.
+ * - o dono é identificado pelo PID. Um processo VIVO nunca perde o lock por
+ *   idade do mtime; o heartbeat só serve como sinal auxiliar. Lock ilegível,
+ *   PID ausente/inválido ou propriedade ambígua NÃO é removido
+ *   automaticamente (fail-closed).
  */
-const ORPHANED_LOCK_TIMEOUT_MS = 30 * 60 * 1000;
 const HEARTBEAT_INTERVAL_MS = 60 * 1000;
 
 export interface LockHandle {
@@ -45,10 +44,9 @@ export class WorkerLock {
   private heartbeat: NodeJS.Timeout | null = null;
 
   private get lockPath(): string {
-    // O diretório do lock pode ser apontado pra outro lugar (usado nos
-    // testes pra não sujar o home de quem roda a suíte).
-    const baseDir = process.env.KORRELO_LOCK_DIR ?? path.join(os.homedir(), ".korrelo");
-    return path.join(baseDir, "deploy-worker.lock");
+    // Mesmo resolvedor usado pelo rollout. KORRELO_LOCK_DIR é independente
+    // de KORRELO_DRAIN_FILE; o caminho é o do processo Core efetivo.
+    return resolveWorkerRuntimePaths(process.env).workerLockPath;
   }
 
   /** Tenta pegar o lock. Devolve false se outro worker está com ele. */
@@ -94,12 +92,21 @@ export class WorkerLock {
   async release(): Promise<void> {
     this.stopHeartbeat();
     if (!this.handle) return;
-    try {
-      fs.rmSync(this.handle.path, { force: true });
-    } catch {
-      // Nada a fazer: o próximo boot detecta o lock órfão.
-    }
+    const lockPath = this.handle.path;
     this.handle = null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as { pid?: unknown };
+      if (parsed?.pid !== process.pid) {
+        // Outra operação passou a ser dona do arquivo: nunca removê-la.
+        this.logger.warn("[deploy] lock do worker pertence a outro processo; não será removido");
+        return;
+      }
+      fs.rmSync(lockPath, { force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.logger.warn(`[deploy] não foi possível remover o próprio lock: ${(error as Error).message}`);
+      }
+    }
   }
 
   /** true quando este processo é o dono do lock. */
@@ -109,16 +116,18 @@ export class WorkerLock {
 
   private isStale(lockPath: string): boolean {
     try {
-      const stat = fs.statSync(lockPath);
-      const age = Date.now() - stat.mtimeMs;
-      if (age > ORPHANED_LOCK_TIMEOUT_MS) return true;
-      // PID morto? (o lock foi criado por um processo que não existe mais)
       const content = fs.readFileSync(lockPath, "utf-8");
-      const parsed = JSON.parse(content) as { pid?: number };
-      if (parsed.pid && !isProcessAlive(parsed.pid)) return true;
-      return false;
+      const parsed = JSON.parse(content) as { pid?: unknown };
+      if (!Number.isSafeInteger(parsed?.pid) || (parsed.pid as number) <= 0) {
+        this.logger.warn("[deploy] lock do worker sem PID válido; não será removido automaticamente");
+        return false;
+      }
+      // Processo vivo = dono vivo, mesmo que o mtime esteja antigo. O mtime
+      // nunca autoriza remover um lock cujo PID ainda existe.
+      return !isProcessAlive(parsed.pid as number);
     } catch {
-      return true;
+      this.logger.warn("[deploy] lock do worker ilegível; não será removido automaticamente");
+      return false;
     }
   }
 

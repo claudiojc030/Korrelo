@@ -28,7 +28,10 @@ describe("worker barrier do rollout nativo", () => {
     const script = `
       const b = require(${JSON.stringify(path.join(LIBS, "worker-barrier.cjs"))});
       b.acquireWorkerBarrier({ lockPath: process.argv[1], timeoutMs: 300, retryMs: 20 })
-        .then((r) => { process.exit(r.ok ? 0 : 2); });
+        .then((r) => {
+          if (!r.ok) process.exit(2);
+          setTimeout(() => { r.release(); process.exit(0); }, 1000);
+        });
     `;
     const children = Array.from(
       { length: 6 },
@@ -40,8 +43,71 @@ describe("worker barrier do rollout nativo", () => {
     );
     const codes = await Promise.all(children);
     expect(codes.filter((code) => code === 0)).toHaveLength(1);
-    expect(fs.existsSync(lockPath)).toBe(true);
+    // O vencedor libera o próprio lock ao terminar; não pode sobrar lock vivo.
+    expect(fs.existsSync(lockPath)).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("não remove lock vivo por mtime antigo; remove lock de PID morto; mantém lock inválido", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "korrelo-barrier-lock-"));
+    const live = path.join(dir, "live.lock");
+    const dead = path.join(dir, "dead.lock");
+    const invalid = path.join(dir, "invalid.lock");
+    try {
+      fs.writeFileSync(live, JSON.stringify({ pid: process.pid, acquiredAt: 1 }), "utf-8");
+      const old = new Date(Date.now() - 31 * 60 * 1000);
+      fs.utimesSync(live, old, old);
+      const liveResult = await barrierLib.acquireWorkerBarrier({ lockPath: live, timeoutMs: 100, retryMs: 10 });
+      expect(liveResult.ok).toBe(false);
+      expect(fs.existsSync(live)).toBe(true);
+
+      fs.writeFileSync(dead, JSON.stringify({ pid: 999999, acquiredAt: 1 }), "utf-8");
+      const deadResult = await barrierLib.acquireWorkerBarrier({ lockPath: dead, timeoutMs: 500, retryMs: 10 });
+      expect(deadResult.ok).toBe(true);
+      expect(deadResult.release()).toBe(true);
+      expect(fs.existsSync(dead)).toBe(false);
+
+      fs.writeFileSync(invalid, "não-json", "utf-8");
+      const invalidResult = await barrierLib.acquireWorkerBarrier({ lockPath: invalid, timeoutMs: 100, retryMs: 10 });
+      expect(invalidResult.ok).toBe(false);
+      expect(fs.existsSync(invalid)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("adota somente drain do self-update da mesma operação e não remove de outra", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "korrelo-barrier-drain-"));
+    const adoptedPath = path.join(dir, "adopted");
+    const foreignPath = path.join(dir, "foreign");
+    const invalidPath = path.join(dir, "invalid");
+    try {
+      fs.writeFileSync(
+        adoptedPath,
+        JSON.stringify({ owner: "self-update", pid: process.pid, expiresAt: Date.now() + 60_000 }),
+        "utf-8",
+      );
+      expect(barrierLib.acquireRolloutDrain({ drainPath: adoptedPath })).toMatchObject({
+        ok: true,
+        adopted: true,
+      });
+      expect(barrierLib.releaseRolloutDrain({ drainPath: adoptedPath, adopted: true })).toBe(true);
+      expect(fs.existsSync(adoptedPath)).toBe(false);
+
+      fs.writeFileSync(
+        foreignPath,
+        JSON.stringify({ owner: "rollout", pid: 999999, expiresAt: Date.now() + 60_000 }),
+        "utf-8",
+      );
+      expect(barrierLib.acquireRolloutDrain({ drainPath: foreignPath }).ok).toBe(false);
+      expect(fs.existsSync(foreignPath)).toBe(true);
+
+      fs.writeFileSync(invalidPath, "não-json", "utf-8");
+      expect(barrierLib.acquireRolloutDrain({ drainPath: invalidPath }).ok).toBe(false);
+      expect(fs.existsSync(invalidPath)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("drain atômico grava JSON e não sobrescreve drain preexistente", () => {

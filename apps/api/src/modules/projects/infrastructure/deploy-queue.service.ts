@@ -1,6 +1,5 @@
 import { ConflictException, Inject, Injectable, Logger, OnApplicationShutdown, OnModuleInit } from "@nestjs/common";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
   DEPLOY_JOB_REPOSITORY,
@@ -9,6 +8,7 @@ import {
 import { DeployJob, type DeployJobTrigger } from "../domain/deploy-job.entity";
 import type { AdaptiveMemoryResult } from "../domain/adaptive-memory";
 import { WorkerLock } from "./worker-lock";
+import { resolveWorkerRuntimePaths } from "./worker-paths";
 import { ResourcePreflightService } from "./resource-preflight.service";
 import { readBuildMemoryRequirementMb } from "./isolated-buildkit-builder";
 import { BuildExclusiveWindow, type BuildExclusiveSnapshot } from "./build-exclusive-window";
@@ -177,9 +177,13 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
   /** Serializa retries concorrentes do mesmo job. */
   private readonly retryingJobIds = new Set<string>();
 
-  /** Arquivo de drain (o estado de pausa sobrevive a um restart da API). */
-  private readonly drainFilePath =
-    process.env.KORRELO_DRAIN_FILE ?? path.join(os.homedir(), ".korrelo", "worker-drain");
+  /**
+   * Arquivo de drain (o estado de pausa sobrevive a um restart da API).
+   * Resolvido pelo MESMO contrato do rollout, independente do WorkerLock.
+   */
+  private get drainFilePath(): string {
+    return resolveWorkerRuntimePaths(process.env).drainPath;
+  }
   private timer: NodeJS.Timeout | null = null;
   private working = false;
   private draining = false;
@@ -296,9 +300,15 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
         pid?: number;
         pidFile?: string | null;
       };
-      if (content.expiresAt && content.expiresAt < Date.now()) {
-        // Drain expirado (update morreu no meio): volta a Working sozinho.
-        this.logger.warn("[deploy] drain expirado - worker voltando a aceitar jobs");
+      const ownerPid = content.pidFile ? readPidFromFile(content.pidFile) : content.pid;
+      // Dono VIVO mantém o drain, mesmo com TTL vencido. Idade não é prova
+      // de que a operação terminou. Só dono comprovadamente morto ou ausente
+      // (com JSON válido) pode ser recuperado automaticamente.
+      if (typeof ownerPid === "number" && ownerPid > 0) {
+        if (isProcessAlive(ownerPid)) return true;
+        this.logger.warn(
+          `[deploy] drain órfão (o processo ${ownerPid} não existe mais) - worker voltando a aceitar jobs`,
+        );
         try {
           fs.rmSync(this.drainFilePath, { force: true });
         } catch {
@@ -306,14 +316,10 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
         }
         return false;
       }
-      // Drain órfão: o processo que colocou o drain não existe mais (o
-      // update morreu junto com a API). Voltar a Working agora é melhor do
-      // que esperar o TTL.
-      const ownerPid = content.pidFile ? readPidFromFile(content.pidFile) : content.pid;
-      if (typeof ownerPid === "number" && ownerPid > 0 && !isProcessAlive(ownerPid)) {
-        this.logger.warn(
-          `[deploy] drain órfão (o processo ${ownerPid} não existe mais) - worker voltando a aceitar jobs`,
-        );
+      if (content.expiresAt && content.expiresAt < Date.now()) {
+        // TTL vencido e nenhum dono vivo: recuperação prevista do drain.
+        // JSON inválido/ilegível continua fail-closed no catch acima.
+        this.logger.warn("[deploy] drain expirado sem dono vivo - worker voltando a aceitar jobs");
         try {
           fs.rmSync(this.drainFilePath, { force: true });
         } catch {
