@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Rollout SEGURO do próprio Korrelo.
 #
-# Este script NUNCA toca nos containers dos projetos (Mesatta, Evolution API,
-# bancos). Ele atualiza somente o Core: código, banco do Core (SQLite),
+# Este script NUNCA toca nos containers protegidos configurados na instalação.
+# Ele atualiza somente o Core: código, banco do Core (SQLite),
 # processos PM2 do Korrelo e arquivos do Core.
 #
 # Uso:
 #   bash scripts/rollout-korrelo.sh            # DRY-RUN REAL (somente leitura)
 #   bash scripts/rollout-korrelo.sh --plan     # só imprime o plano teórico
-#   bash scripts/rollout-korrelo.sh --apply    # executa o rollout de verdade
+#   bash scripts/rollout-korrelo.sh --apply --target-sha <SHA-40> # executa de verdade
 #
 # Update de um checkout ALVO diferente do executor (primeiro rollout):
 #   bash scripts/rollout-korrelo.sh --repo-root /home/korrelo/korrelo
-#   bash scripts/rollout-korrelo.sh --repo-root /home/korrelo/korrelo --apply
+#   bash scripts/rollout-korrelo.sh --repo-root /home/korrelo/korrelo --apply --target-sha <SHA-40>
 #
 # Modos:
 #   --plan  = imprime o plano. NÃO fala com Docker, nem com o banco.
@@ -34,8 +34,8 @@
 #    4. git-check             - working tree sujo ABORTA (nada é descartado)
 #    5. project-snapshot-before - leitura (docker ps/inspect) dos projetos
 #    6. core-backup           - backup consistente do banco do Core (sqlite3 .backup)
-#    7. git-update            - git pull --ff-only
-#    8. install               - npm install
+#    7. git-update            - fetch do SHA exato + merge --ff-only
+#    8. install               - npm ci --include=dev
 #    9. build-shared          - packages/shared-types
 #   10. build-api             - apps/api
 #   11. build-web             - apps/web

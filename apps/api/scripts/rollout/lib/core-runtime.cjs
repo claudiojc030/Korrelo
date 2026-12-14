@@ -273,6 +273,160 @@ async function countActiveDeploysReadOnly({
   return { ok: true, count, databasePath: canonicalOpened };
 }
 
+function normalizePathForCompare(value) {
+  if (!value) return null;
+  try {
+    return fs.realpathSync.native(value);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+function pathEqual(a, b) {
+  const left = normalizePathForCompare(a);
+  const right = normalizePathForCompare(b);
+  if (!left || !right) return false;
+  return samePath(left, right);
+}
+
+/**
+ * Confere se o ambiente usado pelo rollout corresponde ao processo Core
+ * efetivamente ativo no PM2.
+ *
+ * Nunca devolve nem registra valores sensíveis: apenas nomes de campos e
+ * caminhos operacionais.
+ */
+async function verifyCoreProcessEnvironment({
+  coreRoot,
+  coreEnvPath,
+  config,
+  run,
+  processEnv = process.env,
+  home = os.homedir(),
+  currentUid = typeof process.getuid === "function" ? process.getuid() : null,
+  currentUsername = (() => {
+    try {
+      return os.userInfo().username;
+    } catch {
+      return null;
+    }
+  })(),
+} = {}) {
+  const mismatches = [];
+  const failResult = (reason) => ({ ok: false, reason, mismatches, fields: mismatches });
+  if (!coreRoot) return failResult("raiz do Core desconhecida");
+  if (!config) return failResult("configuração do rollout ausente");
+  if (typeof run !== "function") return failResult("runner ausente");
+
+  const pm2App = Array.isArray(config.pm2Apps) && config.pm2Apps[0] ? config.pm2Apps[0] : "korrelo-api";
+  const pm2Result = await run("pm2", ["jlist"], { timeoutMs: 15_000 });
+  if (!pm2Result || pm2Result.code !== 0 || pm2Result.timedOut === true) {
+    return failResult("não foi possível consultar o processo PM2 do Core");
+  }
+  let list;
+  try {
+    list = JSON.parse(String(pm2Result.stdout ?? ""));
+  } catch {
+    return failResult("saída do PM2 ilegível");
+  }
+  if (!Array.isArray(list)) return failResult("saída do PM2 sem lista de processos");
+  const app = list.find((item) => item && item.name === pm2App);
+  if (!app || !app.pm2_env || typeof app.pm2_env !== "object") {
+    return failResult(`processo PM2 do Core não encontrado: ${pm2App}`);
+  }
+  const pm2Env = app.pm2_env;
+  if (typeof pm2Env.status === "string" && pm2Env.status !== "online") {
+    mismatches.push("status_pm2");
+  }
+  const nestedEnv = pm2Env.env && typeof pm2Env.env === "object" ? pm2Env.env : {};
+  const pick = (key) => {
+    if (Object.prototype.hasOwnProperty.call(pm2Env, key)) return pm2Env[key];
+    if (Object.prototype.hasOwnProperty.call(nestedEnv, key)) return nestedEnv[key];
+    return undefined;
+  };
+
+  const expectedCwd = path.join(coreRoot, "apps", "api");
+  const pmCwd = pm2Env.pm_cwd;
+  if (typeof pmCwd !== "string" || !pmCwd.trim()) {
+    mismatches.push("pm_cwd");
+  } else if (!pathEqual(pmCwd, expectedCwd)) {
+    mismatches.push("pm_cwd");
+  }
+
+  // Usuário efetivo: UID quando disponível; senão username. Sem evidência
+  // suficiente, bloqueia (não presume que é o mesmo usuário).
+  const pmUid = Number.isInteger(pm2Env.pm_uid) ? pm2Env.pm_uid : null;
+  const pmUsername = typeof pm2Env.username === "string" && pm2Env.username.trim() ? pm2Env.username.trim() : null;
+  if (pmUid !== null && currentUid !== null) {
+    if (pmUid !== currentUid) mismatches.push("usuario");
+  } else if (pmUsername && currentUsername) {
+    if (pmUsername !== currentUsername) mismatches.push("usuario");
+  } else {
+    mismatches.push("usuario");
+  }
+
+  const picked = {};
+  for (const key of [
+    "DATABASE_URL",
+    "KORRELO_LOCK_DIR",
+    "KORRELO_DRAIN_FILE",
+    "KORRELO_STATE_DIR",
+  ]) {
+    const value = pick(key);
+    if (typeof value === "string" && value.trim()) picked[key] = value;
+  }
+  // O ambiente efetivo do processo é: .env do Core + variáveis que o PM2
+  // injetou no processo (o PM2 vence o arquivo, como no dotenv/config).
+  const effectiveEnv = { ...readDotenvFile(coreEnvPath), ...picked };
+
+  let workerPaths;
+  let database;
+  try {
+    workerPaths = resolveWorkerPaths({ coreRoot, coreEnvPath, env: effectiveEnv, home });
+    database = resolveCoreDatabasePath({ coreRoot, coreEnvPath, env: effectiveEnv });
+  } catch (error) {
+    return failResult(error && error.message ? error.message : "ambiente efetivo do Core inválido");
+  }
+
+  const coreCwd = path.join(coreRoot, "apps", "api");
+  const stateDirValue =
+    typeof effectiveEnv.KORRELO_STATE_DIR === "string" && effectiveEnv.KORRELO_STATE_DIR.trim()
+      ? effectiveEnv.KORRELO_STATE_DIR.trim()
+      : path.join(home, ".korrelo");
+  const effectiveStateDir = path.isAbsolute(stateDirValue)
+    ? path.normalize(stateDirValue)
+    : path.resolve(coreCwd, stateDirValue);
+
+  if (!pathEqual(database.databasePath, config.coreDbPath)) mismatches.push("DATABASE_URL");
+  if (!pathEqual(workerPaths.workerLockPath, config.workerLockPath)) mismatches.push("KORRELO_LOCK_DIR");
+  if (!pathEqual(workerPaths.drainPath, config.drainFilePath)) mismatches.push("KORRELO_DRAIN_FILE");
+  if (config.stateDir && !pathEqual(effectiveStateDir, config.stateDir)) mismatches.push("KORRELO_STATE_DIR");
+
+  if (mismatches.length > 0) {
+    return {
+      ok: false,
+      reason: `ambiente do executor diverge do processo PM2 (${[...new Set(mismatches)].join(", ")})`,
+      mismatches: [...new Set(mismatches)],
+      pm2App,
+    };
+  }
+
+  return {
+    ok: true,
+    reason: null,
+    mismatches: [],
+    pm2App,
+    // Só caminhos operacionais; nenhum valor sensível.
+    checked: {
+      databasePath: database.databasePath,
+      workerLockPath: workerPaths.workerLockPath,
+      drainPath: workerPaths.drainPath,
+      stateDir: effectiveStateDir,
+      coreCwd: expectedCwd,
+    },
+  };
+}
+
 module.exports = {
   readDotenvFile,
   resolveEffectiveCoreEnv,
@@ -281,4 +435,5 @@ module.exports = {
   countActiveDeploysReadOnly,
   sqliteFileFromDatabaseUrl,
   samePath,
+  verifyCoreProcessEnvironment,
 };
