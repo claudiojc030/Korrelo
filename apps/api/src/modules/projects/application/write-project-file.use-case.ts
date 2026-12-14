@@ -1,9 +1,9 @@
 import { BadRequestException, Inject, Injectable, NotFoundException } from "@nestjs/common";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import { apiError } from "../../../infrastructure/api-error";
 import { PROJECT_REPOSITORY, type ProjectRepository } from "../domain/project.repository";
 import { getProjectWorkspacePath } from "../infrastructure/workspace-paths";
-import { resolveSafeProjectPath } from "../infrastructure/project-file-path";
+import { openRegularFileNoFollow, resolveSafeProjectEntry } from "../infrastructure/project-file-path";
 
 const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024;
 
@@ -21,16 +21,20 @@ export class WriteProjectFileUseCase {
     }
 
     const workspaceRoot = getProjectWorkspacePath(projectId);
-    const targetPath = resolveSafeProjectPath(workspaceRoot, relativePath);
+    const entry = await resolveSafeProjectEntry(workspaceRoot, relativePath, "file");
 
-    // Só permite sobrescrever arquivo existente. Criar arquivo novo pelo
-    // editor fica fora de escopo por enquanto (evita, por exemplo, criar
-    // caminhos com pastas intermediárias inexistentes sem querer).
-    const stat = await fs.stat(targetPath).catch(() => null);
-    if (!stat || stat.isDirectory()) {
-      throw new BadRequestException(apiError("FILE_NOT_FOUND", "Arquivo não encontrado."));
+    // Sobrescreve apenas arquivo regular existente; abre sem O_TRUNC e sem
+    // seguir symlink no componente final (O_NOFOLLOW quando suportado).
+    const handle = await openRegularFileNoFollow(entry.path, fsConstants.O_WRONLY);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new BadRequestException(apiError("FILE_NOT_FOUND", "Arquivo não encontrado."));
+      }
+      await handle.truncate(0);
+      await handle.writeFile(content, "utf-8");
+    } finally {
+      await handle.close().catch(() => undefined);
     }
-
-    await fs.writeFile(targetPath, content, "utf-8");
   }
 }

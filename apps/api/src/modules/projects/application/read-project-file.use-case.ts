@@ -1,11 +1,11 @@
 import { BadRequestException, Inject, Injectable, NotFoundException } from "@nestjs/common";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import { apiError } from "../../../infrastructure/api-error";
 import { PROJECT_REPOSITORY, type ProjectRepository } from "../domain/project.repository";
 import { getProjectWorkspacePath } from "../infrastructure/workspace-paths";
-import { resolveSafeProjectPath } from "../infrastructure/project-file-path";
+import { openRegularFileNoFollow, resolveSafeProjectEntry } from "../infrastructure/project-file-path";
 
-const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024; // 2MB, é editor de texto, não visualizador de binário grande.
+const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024;
 
 function looksLikeBinary(buffer: Buffer): boolean {
   const sampleSize = Math.min(buffer.length, 8000);
@@ -26,23 +26,26 @@ export class ReadProjectFileUseCase {
     }
 
     const workspaceRoot = getProjectWorkspacePath(projectId);
-    const targetPath = resolveSafeProjectPath(workspaceRoot, relativePath);
+    const entry = await resolveSafeProjectEntry(workspaceRoot, relativePath, "file");
 
-    const stat = await fs.stat(targetPath);
-    if (stat.isDirectory()) {
-      throw new BadRequestException(apiError("PATH_IS_DIRECTORY", "Esse caminho é uma pasta, não um arquivo."));
+    const handle = await openRegularFileNoFollow(entry.path, fsConstants.O_RDONLY);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new BadRequestException(apiError("PATH_IS_DIRECTORY", "Esse caminho é uma pasta, não um arquivo."));
+      }
+      if (stat.size > MAX_FILE_SIZE_BYTES) {
+        throw new BadRequestException(
+          apiError("FILE_TOO_LARGE", `Arquivo grande demais pra abrir aqui (${Math.round(stat.size / 1024)}KB, limite 2MB).`),
+        );
+      }
+      const buffer = await handle.readFile();
+      if (looksLikeBinary(buffer)) {
+        throw new BadRequestException(apiError("FILE_IS_BINARY", "Esse arquivo parece binário, não dá pra abrir como texto."));
+      }
+      return { content: buffer.toString("utf-8") };
+    } finally {
+      await handle.close().catch(() => undefined);
     }
-    if (stat.size > MAX_FILE_SIZE_BYTES) {
-      throw new BadRequestException(
-        apiError("FILE_TOO_LARGE", `Arquivo grande demais pra abrir aqui (${Math.round(stat.size / 1024)}KB, limite 2MB).`),
-      );
-    }
-
-    const buffer = await fs.readFile(targetPath);
-    if (looksLikeBinary(buffer)) {
-      throw new BadRequestException(apiError("FILE_IS_BINARY", "Esse arquivo parece binário, não dá pra abrir como texto."));
-    }
-
-    return { content: buffer.toString("utf-8") };
   }
 }
