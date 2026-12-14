@@ -34,6 +34,13 @@ const { countActiveDeploysReadOnly, resolveWorkerPaths } = require("./core-runti
 const { normalizeFullSha, verifyCommitInRepo } = require("./update-identity.cjs");
 const { healthChecksForPhase } = require("./install-config.cjs");
 const { captureArtifacts, restoreArtifacts } = require("./artifact-backup.cjs");
+const {
+  dependencyManifestsChanged,
+  captureDependencySnapshot,
+  restoreDependencySnapshot,
+  cleanupDependencySnapshot,
+  manualDependencyRecoverySteps,
+} = require("./dependency-snapshot.cjs");
 const { checkBuildToolchain, formatCommandFailure } = require("./toolchain.cjs");
 const { readHealthConfig, waitForHealthyEndpoint } = require("./health-check.cjs");
 const {
@@ -64,6 +71,7 @@ const STAGES = [
   { id: "core-backup", title: "Backup consistente do banco do Core", writes: true },
   { id: "git-update", title: "Atualizar para o SHA autorizado (fast-forward exato)", writes: true },
   { id: "artifacts-snapshot", title: "Snapshot dos artefatos do Core (sem compilação)", writes: true },
+  { id: "dependency-snapshot", title: "Preservar node_modules/.next anteriores antes do npm ci", writes: true },
   { id: "install", title: "npm ci (instalação determinística, revalidando recursos)", writes: true },
   {
     id: "worktree-check",
@@ -133,6 +141,7 @@ const STAGE_PERCENT = {
   "core-backup": 15,
   "git-update": 20,
   "artifacts-snapshot": 22,
+  "dependency-snapshot": 24,
   install: 30,
   "worktree-check": 32,
   "toolchain-check": 34,
@@ -908,6 +917,9 @@ async function executeRollout({
     // Última checagem de recursos do host (por que o build pode/ não pode
     // rodar agora).
     resourceCheck: null,
+    dependencyChanged: false,
+    dependencySnapshot: null,
+    manualRecovery: null,
   };
 
   const thresholds = readThresholds();
@@ -1005,6 +1017,8 @@ async function executeRollout({
   let pm2Restarted = false;
   // Snapshot dos artefatos do Core (usado na recuperação sem compilação).
   let artifactSnapshot = null;
+  // Snapshot restaurável de node_modules/Next standalone quando o lockfile muda.
+  let dependencySnapshot = null;
   // Prioridade baixa e heap dos processos Node do rollout. Declarados aqui
   // para que o ROLLBACK também use (o rollback nunca é abortado por
   // recurso: ele precisa concluir).
@@ -1244,6 +1258,14 @@ async function executeRollout({
     }
     record("git-check", "ok", `working tree limpo, branch=${targetBranch}, fast-forward ok`);
 
+    const dependencyChanged = await dependencyManifestsChanged({
+      targetRepoRoot,
+      fromCommit: plan.git.commit,
+      toCommit: authorizedSha,
+      run,
+    });
+    state.dependencyChanged = dependencyChanged === true;
+
     // ---------------------------------------------------------------- recursos
     // Antes de QUALQUER build/install: mede RAM, swap, load e disco. Se a
     // pressão for TRANSITÓRIA, espera o host normalizar (cooldown); se for
@@ -1347,6 +1369,36 @@ async function executeRollout({
           ? `nada capturado: ${artifactSnapshot.skipped.map((a) => `${a.name} (${a.reason})`).join(", ")}`
           : "nada capturado",
       );
+    }
+
+    // ------------------------------------------------ snapshot de dependências
+    // Se package.json/package-lock.json mudaram, preserva node_modules e
+    // Next standalone antigos por rename no mesmo filesystem. Sem isso o
+    // rollback não pode reconstruir a versão anterior de forma consistente
+    // sem reinstalar dependências (o que não é feito automaticamente).
+    if (dependencyChanged) {
+      try {
+        dependencySnapshot = captureDependencySnapshot({
+          targetRepoRoot,
+          backupDir: resolvePath(config.artifactBackupDir),
+          stamp: timestamp(now),
+        });
+        state.dependencySnapshot = {
+          root: dependencySnapshot.root,
+          moved: dependencySnapshot.moved,
+          copiedManifests: dependencySnapshot.copiedManifests,
+        };
+        record(
+          "dependency-snapshot",
+          "ok",
+          dependencySnapshot.moved.join(", ") || "sem node_modules/.next para preservar",
+        );
+      } catch (error) {
+        record("dependency-snapshot", "failed", error.message);
+        throw error;
+      }
+    } else {
+      record("dependency-snapshot", "ok", "manifestos de dependência inalterados");
     }
 
     // ---------------------------------------------------------------- install
@@ -1636,6 +1688,15 @@ async function executeRollout({
     drainWritten = false;
     record("worker-release", "ok");
 
+    if (dependencySnapshot?.captured) {
+      const cleaned = cleanupDependencySnapshot(dependencySnapshot);
+      if (!cleaned) log("[rollout] aviso: snapshot antigo de dependências não pôde ser removido");
+      state.dependencySnapshot = {
+        ...(state.dependencySnapshot || {}),
+        cleaned: cleaned === true,
+      };
+    }
+
     state.status = "completed";
     record("complete", "ok");
     writeStatus();
@@ -1663,6 +1724,8 @@ async function executeRollout({
           buildEnv: buildEnvVars,
           pm2Restarted,
           artifactSnapshot,
+          dependencySnapshot,
+          dependencyChanged: Boolean(dependencySnapshot?.captured),
           thresholds,
           readResources,
           resourceProvider,
@@ -1682,6 +1745,9 @@ async function executeRollout({
       state.recoveryRequired = rollback.recoveryRequired === true || rollback.status === "RECOVERY_REQUIRED";
       state.recoveryStatus = rollback.status ?? null;
       state.recoveryCritical = rollback.critical === true;
+    }
+    if (Array.isArray(rollback.manualProcedure) && rollback.manualProcedure.length > 0) {
+      state.manualRecovery = rollback.manualProcedure;
     }
 
     // Libera o worker somente quando é seguro: nada foi alterado, ou o
@@ -1856,6 +1922,8 @@ async function rollbackCore({
   buildEnv: buildEnvVars = undefined,
   pm2Restarted = false,
   artifactSnapshot = null,
+  dependencySnapshot = null,
+  dependencyChanged = false,
   thresholds = null,
   readResources = null,
   resourceProvider = null,
@@ -1966,6 +2034,133 @@ async function rollbackCore({
     return { ok: true, reason: null, git: gitRestore, steps, fastArtifactRestore: true };
   }
   log(`[rollout] rollback rápido indisponível: ${fast.reason}`);
+
+  // 0.5) Dependências alteradas: restaura node_modules/.next antigos (rename,
+  // sem compilação) + Git + artefatos. Se não for possível garantir a
+  // instalação consistente, NÃO roda rebuild com node_modules incompatível:
+  // mantém drain/backups e devolve procedimento manual controlado.
+  if (dependencyChanged || dependencySnapshot?.captured) {
+    const manualProcedure = manualDependencyRecoverySteps({
+      targetRepoRoot,
+      backupRoot: resolvePath(config.artifactBackupDir),
+      previousCommit,
+    });
+    const gitRestore = await restoreTargetGitState({
+      targetRepoRoot,
+      previousBranch,
+      previousCommit,
+      allowedPaths,
+      run,
+    });
+    steps.push({ step: "restore-git", code: gitRestore.ok ? 0 : 1, detail: gitRestore.reason ?? null });
+
+    let depRestore = { ok: false, reason: "snapshot de dependências não capturado" };
+    if (dependencySnapshot?.captured) {
+      depRestore = restoreDependencySnapshot({
+        targetRepoRoot,
+        snapshot: dependencySnapshot,
+      });
+      steps.push({
+        step: "restore-dependencies",
+        code: depRestore.ok ? 0 : 1,
+        detail: depRestore.reason ?? (depRestore.restored || []).join(", "),
+      });
+    } else {
+      steps.push({ step: "restore-dependencies", code: 1, detail: depRestore.reason });
+    }
+
+    const artifactsRestore = restoreArtifacts({ snapshot: artifactSnapshot, targetRepoRoot });
+    steps.push({
+      step: "restore-artifacts",
+      code: artifactsRestore.code,
+      detail: artifactsRestore.detail,
+    });
+
+    if (!gitRestore.ok || !depRestore.ok || artifactsRestore.code !== 0) {
+      const reasons = [
+        !gitRestore.ok ? `Git: ${gitRestore.reason}` : null,
+        !depRestore.ok ? `dependências: ${depRestore.reason}` : null,
+        artifactsRestore.code !== 0 ? `artefatos: ${artifactsRestore.detail}` : null,
+      ].filter(Boolean);
+      const reason =
+        `Recuperação de dependências não confirmada (${reasons.join("; ")}). ` +
+        "Nenhum rebuild pesado foi iniciado com node_modules incompatível; drain e backups preservados.";
+      log(`[rollout] RECOVERY_REQUIRED: ${reason}`);
+      return {
+        ok: false,
+        deferred: true,
+        critical: true,
+        status: "RECOVERY_REQUIRED",
+        recoveryRequired: true,
+        reason,
+        manualProcedure,
+        git: gitRestore,
+        dependencyRestore: depRestore,
+        steps,
+      };
+    }
+
+    const pm2 = await run("pm2", ["restart", ...config.pm2Apps], {
+      cwd: targetRepoRoot,
+      timeoutMs: 120_000,
+    });
+    steps.push({ step: "pm2-restart-core", code: pm2.code });
+    if (pm2.code !== 0) {
+      const reason =
+        "Dependências antigas restauradas, mas pm2 restart do Core falhou; recuperação requer validação manual.";
+      log(`[rollout] RECOVERY_REQUIRED: ${reason}`);
+      return {
+        ok: false,
+        deferred: true,
+        critical: true,
+        status: "RECOVERY_REQUIRED",
+        recoveryRequired: true,
+        reason,
+        manualProcedure,
+        git: gitRestore,
+        dependencyRestore: depRestore,
+        steps,
+      };
+    }
+
+    const health = await waitForHealthyEndpoint({
+      url: config.apiHealthUrl,
+      label: "rollback-deps-health: API",
+      run,
+      log,
+      config: healthSettings,
+      sleep,
+    });
+    steps.push({ step: "health-api", code: health.ok ? 0 : 1, detail: health.reason ?? null });
+    if (!health.ok) {
+      const reason =
+        `Dependências antigas e Git restaurados, mas health da API falhou (${health.reason}); recuperação manual necessária.`;
+      log(`[rollout] RECOVERY_REQUIRED: ${reason}`);
+      return {
+        ok: false,
+        deferred: true,
+        critical: true,
+        status: "RECOVERY_REQUIRED",
+        recoveryRequired: true,
+        reason,
+        manualProcedure,
+        git: gitRestore,
+        dependencyRestore: depRestore,
+        steps,
+      };
+    }
+
+    log("[rollout] rollback concluído por restauração de dependências/artefatos (sem rebuild)");
+    return {
+      ok: true,
+      reason: null,
+      git: gitRestore,
+      dependencyRestore: depRestore,
+      steps,
+      fastArtifactRestore: false,
+      dependencyRestorePath: true,
+    };
+  }
 
   /**
    * Recuperação adiada: sem build, sem restart de PM2 - mas o Git do alvo

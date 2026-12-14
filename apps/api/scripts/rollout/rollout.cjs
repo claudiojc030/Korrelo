@@ -530,9 +530,13 @@ async function main() {
       } else if (result.rollback.deferred) {
         console.error("");
         console.error(`[${result.rollback.status}] ${result.rollback.reason}`);
-        console.error(
-          "Os containers de projeto não foram tocados.",
-        );
+        console.error("Os containers de projeto não foram tocados.");
+        if (Array.isArray(result.rollback.manualProcedure)) {
+          console.error("Procedimento manual controlado:");
+          for (const step of result.rollback.manualProcedure) {
+            console.error(`  - ${step}`);
+          }
+        }
       } else {
         console.error(
           result.rollback.ok

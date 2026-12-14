@@ -705,9 +705,13 @@ O que ele garante:
 - **reinicia só o PM2 do Core** (`korrelo-api` e `korrelo-web`);
 - **drena o worker de deploy** durante a janela e libera no fim;
 - em caso de falha, **volta o Core ao commit anterior** (restauração rápida
-  por artefatos quando possível, sem rebuild sob pressão; senão rebuild +
-  restart do PM2 do Core). As migrations são aditivas: a versão anterior
-  ignora as colunas novas, então não há revert de schema;
+  por artefatos quando possível, sem rebuild sob pressão; quando
+  `package.json`/`package-lock.json` mudam, `node_modules` e `.next` antigos
+  são preservados por rename e restaurados sem compilar; se o snapshot não
+  puder ser restaurado, o rollout mantém drain/backups e marca
+  `RECOVERY_REQUIRED` com procedimento manual, sem `npm ci`/rebuild pesado
+  automático). As migrations são aditivas: a versão anterior ignora as
+  colunas novas, então não há revert de schema;
 - **não restaura SQLite automaticamente** (o backup pré-update é preservado
   para decisão manual), mantém snapshots/backups e, em recuperação adiada ou
   pendente, mantém o drain bloqueando até liberação explícita; containers
