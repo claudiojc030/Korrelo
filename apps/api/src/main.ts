@@ -7,6 +7,7 @@ import * as express from "express";
 import { AppModule } from "./app.module";
 import { ensureRequiredSecrets } from "./infrastructure/ensure-required-secrets";
 import { rejectUnsupportedContentEncoding } from "./infrastructure/request-encoding";
+import { createTrustProxySetting } from "./infrastructure/trusted-proxy";
 
 ensureRequiredSecrets();
 
@@ -24,9 +25,9 @@ async function bootstrap() {
   // (necessário pra verificar a assinatura HMAC dos webhooks do GitHub,
   // ver github-webhook.controller.ts).
   const app = await NestFactory.create(AppModule, { bodyParser: false });
-  // Atrás do nginx (reverse proxy da VPS), precisa confiar no cabeçalho
-  // X-Forwarded-Proto pra saber que a conexão original é https.
-  app.getHttpAdapter().getInstance().set("trust proxy", 1);
+  // Proxies confiáveis explícitos (TRUST_PROXY). Default: loopback (nginx local).
+  // Acesso externo direto não consegue falsificar X-Forwarded-For/Proto.
+  app.getHttpAdapter().getInstance().set("trust proxy", createTrustProxySetting(process.env.TRUST_PROXY));
   app.use(helmet());
   app.use(cookieParser());
   // ANTES dos parsers: corpo com Content-Encoding não suportado (inclui

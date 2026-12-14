@@ -716,6 +716,13 @@ O que ele garante:
 O status do último rollout fica em `~/.korrelo/rollouts/last.json` (e em
 `GET /api/rollout/status`).
 
+### Autenticação, sessões e proxy confiável
+
+- Access tokens JWT usam HS256 com `issuer`/`audience`, `jti` individual e `sid` estável da sessão; expiração padrão **15m** (`JWT_EXPIRES_IN` aceita 60s..15m e valor inválido bloqueia). Refresh rotativo mantém o mesmo `sid`; logout/revogação encerram a sessão no SQLite e invalidam access tokens imediatamente. Tokens antigos sem `sid` exigem novo login após a migração.
+- `TRUST_PROXY` define proxies confiáveis: default `loopback` (nginx local `127.0.0.1`/`::1`); `false` para acesso externo direto; ou lista explícita de IPs/CIDRs (`TRUST_PROXY=10.0.0.5,172.16.0.0/12`). Valor inválido falha a inicialização; cabeçalhos `X-Forwarded-*` de origem não confiável são ignorados.
+- Terminais WebSocket revalidam a sessão no handshake, antes de iniciar/operar e periodicamente (`KORRELO_TERMINAL_SESSION_CHECK_MS`, default 5s); logout/revogação encerram sockets e processos PTY pertencentes à sessão.
+- O editor de arquivos só acessa arquivos regulares dentro do workspace do projeto (sem links simbólicos/junctions, `..`, caminhos absolutos ou `.env*`/`.git`).
+
 ## Segurança
 
 - **Login em duas etapas (2FA)**: ative em Segurança → Autenticação em duas
