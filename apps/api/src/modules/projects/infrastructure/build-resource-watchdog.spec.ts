@@ -175,25 +175,32 @@ describe("BuildResourceWatchdog", () => {
   });
 
   it("não cancela com PSI global alto confinado ao builder", async () => {
-    const onCritical = jest.fn();
-    const handle = watchdog.start({
-      provider: provider({
-        memAvailableMb: 2800,
-        memoryPressure: { available: true, someAvg10: 22.77, fullAvg10: 13.77 },
-      }),
-      cgroupProvider: async () => cgroup(),
-      minimumMemAvailableMb: 1200,
-      memoryConsecutiveBreaches: 3,
-      intervalMs: 5,
-      onCritical,
-    });
+    jest.useFakeTimers();
+    try {
+      const onCritical = jest.fn();
+      const handle = watchdog.start({
+        provider: provider({
+          memAvailableMb: 2800,
+          memoryPressure: { available: true, someAvg10: 22.77, fullAvg10: 13.77 },
+        }),
+        cgroupProvider: async () => cgroup(),
+        minimumMemAvailableMb: 1200,
+        memoryConsecutiveBreaches: 3,
+        intervalMs: 5,
+        onCritical,
+      });
 
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    handle.stop();
+      // 30ms = até 6 ticks + amostra inicial; muito abaixo das 15 amostras
+      // exigidas pelo caminho de PSI crítico persistente (que tem teste próprio).
+      await jest.advanceTimersByTimeAsync(30);
+      handle.stop();
 
-    expect(onCritical).not.toHaveBeenCalled();
-    expect(handle.telemetry().builder.peakMemoryMb).toBe(700);
-    expect(handle.telemetry().builder.cgroupPeakMemoryMb).toBe(950);
+      expect(onCritical).not.toHaveBeenCalled();
+      expect(handle.telemetry().builder.peakMemoryMb).toBe(700);
+      expect(handle.telemetry().builder.cgroupPeakMemoryMb).toBe(950);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("cancela por PSI global crítico persistente mesmo sem cgroup", async () => {
