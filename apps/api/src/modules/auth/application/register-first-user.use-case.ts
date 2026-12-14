@@ -36,7 +36,12 @@ export class RegisterFirstUserUseCase {
 
     const passwordHash = await this.passwordHasher.hash(input.password);
     const user = User.create(input.username, passwordHash);
-    await this.repository.save(user);
+    const created = await this.repository.createFirstIfNone(user);
+    if (!created) {
+      throw new ConflictException(
+        apiError("ACCOUNT_ALREADY_EXISTS", "Já existe uma conta configurada neste Korrelo. Use /auth/login."),
+      );
+    }
 
     const { accessToken, refreshToken } = await this.tokenPairIssuer.issue(
       user.id,

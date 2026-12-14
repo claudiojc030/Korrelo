@@ -38,6 +38,18 @@ export class PrismaUserRepository implements UserRepository {
     return this.toDomain(row);
   }
 
+  async createFirstIfNone(user: User): Promise<boolean> {
+    // Única instrução SQL atômica no SQLite: o write lock do banco serializa
+    // processos concorrentes; o segundo INSERT ... WHERE NOT EXISTS afeta 0
+    // linhas. Não depende de mutex em memória nem de migration.
+    const affected = await this.prisma.$executeRaw`
+      INSERT INTO "User" ("id", "username", "passwordHash", "twoFactorEnabled", "createdAt")
+      SELECT ${user.id}, ${user.username}, ${user.passwordHash}, 0, ${user.createdAt}
+      WHERE NOT EXISTS (SELECT 1 FROM "User")
+    `;
+    return affected === 1;
+  }
+
   async update(user: User): Promise<User> {
     const row = await this.prisma.user.update({
       where: { id: user.id },

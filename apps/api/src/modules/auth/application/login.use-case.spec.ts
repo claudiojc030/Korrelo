@@ -19,6 +19,7 @@ function buildUseCase(overrides?: {
     findFirst: jest.fn(),
     findById: jest.fn(),
     save: jest.fn(),
+    createFirstIfNone: jest.fn(),
     update: jest.fn(),
   };
   const passwordHasher: PasswordHasher = {

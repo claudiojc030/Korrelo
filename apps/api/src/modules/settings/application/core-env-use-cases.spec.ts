@@ -49,6 +49,9 @@ class FakeUserRepository implements UserRepository {
   async save(user: User): Promise<User> {
     return user;
   }
+  async createFirstIfNone(): Promise<boolean> {
+    return false;
+  }
   async update(user: User): Promise<User> {
     return user;
   }
