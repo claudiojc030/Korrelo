@@ -30,6 +30,7 @@
     "engine.io-client": "6.6.9",
     "socket.io-adapter": "2.5.9",
     "ws": "8.23.2",
+    "dompurify": "3.5.1",
     "@nestjs/platform-socket.io": {
       "socket.io": "4.8.4"
     }
