@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "protectedContainers": [],
+  "healthChecks": [],
+  "pm2Apps": ["korrelo-api", "korrelo-web"],
+  "apiHealthUrl": "http://127.0.0.1:3001/health",
+  "webHealthUrl": "http://127.0.0.1:3000/",
+  "paths": {
+    "coreEnvPath": "apps/api/.env",
+    "coreBackupDir": "~/korrelo-backups",
+    "artifactBackupDir": "~/korrelo-artifact-backups",
+    "statusDir": "~/.korrelo/rollouts"
+  },
+  "notes": [
+    "Exemplo genérico. Copie para ~/.korrelo/install-config.json e ajuste à instalação.",
+    "protectedContainers: nomes exatos dos containers que serão apenas inspecionados antes/depois.",
+    "healthChecks: { id, url, required, timeoutMs, phases: [before|during|after] }.",
+    "Nunca versione a configuração particular da instalação."
+  ]
+}

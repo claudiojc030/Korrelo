@@ -31,6 +31,8 @@ const {
   releaseRolloutDrain,
 } = require("./worker-barrier.cjs");
 const { countActiveDeploysReadOnly, resolveWorkerPaths } = require("./core-runtime.cjs");
+const { normalizeFullSha, verifyCommitInRepo } = require("./update-identity.cjs");
+const { healthChecksForPhase } = require("./install-config.cjs");
 const { captureArtifacts, restoreArtifacts } = require("./artifact-backup.cjs");
 const { checkBuildToolchain, formatCommandFailure } = require("./toolchain.cjs");
 const { readHealthConfig, waitForHealthyEndpoint } = require("./health-check.cjs");
@@ -51,7 +53,7 @@ const STAGES = [
   { id: "lock", title: "Pegar o lock de rollout", writes: true },
   { id: "worker-barrier", title: "Adquirir a barreira do WorkerLock", writes: true },
   { id: "worker-drain", title: "Colocar o worker de deploy em draining", writes: true },
-  { id: "mesatta-before", title: "Health público do Mesatta antes da atualização", writes: false },
+  { id: "external-before", title: "Healthchecks externos antes da atualização", writes: false },
   { id: "git-check", title: "Verificar working tree (abortar se sujo)", writes: false },
   {
     id: "resource-preflight",
@@ -60,7 +62,7 @@ const STAGES = [
   },
   { id: "snapshot-before", title: "Snapshot dos containers de projeto (leitura)", writes: false },
   { id: "core-backup", title: "Backup consistente do banco do Core", writes: true },
-  { id: "git-update", title: "git pull (só com working tree limpo)", writes: true },
+  { id: "git-update", title: "Atualizar para o SHA autorizado (fast-forward exato)", writes: true },
   { id: "artifacts-snapshot", title: "Snapshot dos artefatos do Core (sem compilação)", writes: true },
   { id: "install", title: "npm ci (instalação determinística, revalidando recursos)", writes: true },
   {
@@ -82,11 +84,11 @@ const STAGES = [
     writes: true,
   },
   { id: "migration", title: "prisma migrate deploy (só após backup válido)", writes: true },
-  { id: "mesatta-during", title: "Health público do Mesatta antes do restart do Core", writes: false },
+  { id: "external-during", title: "Healthchecks externos antes do restart do Core", writes: false },
   { id: "permissions", title: "Permissões dos arquivos do Core (.env 600, dev.db 600)", writes: true },
   { id: "pm2-restart", title: "Reiniciar SOMENTE o PM2 do Korrelo", writes: true },
   { id: "health-core", title: "Health do Core (API, web, PM2, banco)", writes: false },
-  { id: "mesatta-after", title: "Health público do Mesatta após o restart do Core", writes: false },
+  { id: "external-after", title: "Healthchecks externos após o restart do Core", writes: false },
   { id: "snapshot-after", title: "Snapshot dos containers de projeto (leitura)", writes: false },
   { id: "compare-projects", title: "Comparar snapshots (divergência = falha crítica)", writes: false },
   {
@@ -124,7 +126,7 @@ const STAGE_PERCENT = {
   lock: 4,
   "worker-barrier": 4,
   "worker-drain": 5,
-  "mesatta-before": 6,
+  "external-before": 6,
   "git-check": 8,
   "resource-preflight": 10,
   "snapshot-before": 12,
@@ -139,11 +141,11 @@ const STAGE_PERCENT = {
   "build-web": 70,
   "web-assets": 78,
   migration: 85,
-  "mesatta-during": 91,
+  "external-during": 91,
   permissions: 90,
   "pm2-restart": 93,
   "health-core": 96,
-  "mesatta-after": 97,
+  "external-after": 97,
   "snapshot-after": 98,
   "compare-projects": 99,
   "git-verify": 99,
@@ -177,11 +179,14 @@ function defaultConfig(repoRoot) {
     coreBackupDir: path.join(os.homedir(), "korrelo-backups"),
     artifactBackupDir: path.join(os.homedir(), "korrelo-artifact-backups"),
     coreEnvPath: path.join(repoRoot, "apps", "api", ".env"),
+    protectedContainers: [],
     projects: [],
+    healthChecks: [],
     pm2Apps: ["korrelo-api", "korrelo-web"],
     apiHealthUrl: "http://127.0.0.1:3001/health",
     webHealthUrl: "http://127.0.0.1:3000/",
-    mesattaHealthUrl: "https://mesatta.com.br/health/ready",
+    installConfig: { source: "defaults", configPath: null, exists: false },
+    targetSha: null,
     // lockPath = lock do rollout; workerLockPath = MESMO lock do worker.
     lockPath: defaultLockPath(),
     workerLockPath: path.join(
@@ -267,17 +272,66 @@ async function countActiveDeploys({ dbPath, run, timeoutMs = 15_000 }) {
   });
 }
 
-/** Health público do Mesatta, sem ler nem imprimir o corpo. */
-async function checkMesattaHealth({ url, run }) {
-  if (!url) return { ok: true, skipped: true, reason: null };
-  const result = await run("curl", ["-fsS", "-o", "/dev/null", "--max-time", "8", url], {
-    timeoutMs: 15_000,
-  });
+function redactHealthUrl(raw) {
+  try {
+    const url = new URL(String(raw));
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return "url inválida";
+  }
+}
+
+async function checkExternalHealth({ check, run }) {
+  const timeoutSec = Math.max(1, Math.ceil((Number(check.timeoutMs) || 8_000) / 1000));
+  const result = await run(
+    "curl",
+    ["-fsS", "-o", "/dev/null", "--max-time", String(timeoutSec), check.url],
+    { timeoutMs: timeoutSec * 1000 + 7_000 },
+  );
+  const ok = result.code === 0 && result.timedOut !== true;
   return {
-    ok: result.code === 0,
-    skipped: false,
-    reason: result.code === 0 ? null : "health público do Mesatta falhou",
+    id: check.id,
+    required: check.required !== false,
+    url: redactHealthUrl(check.url),
+    ok,
+    reason: ok ? null : `healthcheck externo "${check.id}" indisponível (${redactHealthUrl(check.url)})`,
   };
+}
+
+async function runExternalHealthPhase({ phase, config, run, record, log }) {
+  const checks = healthChecksForPhase(config, phase);
+  if (checks.length === 0) {
+    record(`external-${phase}`, "ok", "nenhum healthcheck externo configurado");
+    return;
+  }
+  for (const check of checks) {
+    const result = await checkExternalHealth({ check, run });
+    if (result.ok) {
+      log(`[rollout] healthcheck externo "${result.id}" ok (${result.url})`);
+    } else if (result.required) {
+      record(`external-${phase}`, "failed", result.reason);
+      throw new Error(`${result.reason} na fase ${phase}${check.required ? " (obrigatório)" : ""}`);
+    } else {
+      log(`[rollout] AVISO healthcheck externo opcional "${result.id}" indisponível (${result.url})`);
+    }
+  }
+  record(`external-${phase}`, "ok", `${checks.length} healthcheck(s) externo(s) verificado(s)`);
+}
+
+function missingProtectedContainers(config, snapshot) {
+  const names = Array.isArray(config.protectedContainers)
+    ? config.protectedContainers
+    : (config.projects ?? []).map((item) => item.name);
+  const missing = [];
+  for (const name of names) {
+    const project = snapshot?.projects?.[name];
+    if (!project || !project.containers || !project.containers[name]) missing.push(name);
+  }
+  return missing;
 }
 
 /**
@@ -299,6 +353,8 @@ const READ_ONLY_COMMANDS = {
     "ls-remote",
     "ls-tree",
     "merge-base",
+    "cat-file",
+    "rev-list",
   ],
   docker: ["ps", "inspect", "stats", "version", "info"],
   pm2: ["jlist", "status", "describe", "pid"],
@@ -452,6 +508,7 @@ async function runReadOnlyPreflight({
   executed = [],
   readResources = null,
   resourceProvider = null,
+  targetSha = null,
 }) {
   const problems = [];
   const checks = [];
@@ -478,12 +535,24 @@ async function runReadOnlyPreflight({
   const remoteResult = await readOnlyRun("git", ["-C", targetRepoRoot, "remote", "get-url", "origin"], {
     timeoutMs: 10_000,
   });
-  const candidateResult = await readOnlyRun(
-    "git",
-    ["-C", targetRepoRoot, "rev-parse", "--verify", "origin/main"],
-    { timeoutMs: 10_000 },
-  );
-  const candidateCommit = candidateResult.code === 0 ? candidateResult.stdout.trim() || null : null;
+  let candidateCommit = null;
+  let candidateError = null;
+  if (targetSha) {
+    const verified = await verifyCommitInRepo({
+      repoRoot: targetRepoRoot,
+      targetSha,
+      run: readOnlyRun,
+    });
+    candidateCommit = verified.ok ? verified.sha : null;
+    candidateError = verified.ok ? null : verified.reason;
+  } else {
+    const candidateResult = await readOnlyRun(
+      "git",
+      ["-C", targetRepoRoot, "rev-parse", "--verify", "origin/main"],
+      { timeoutMs: 10_000 },
+    );
+    candidateCommit = candidateResult.code === 0 ? candidateResult.stdout.trim() || null : null;
+  }
 
   const executorCommitResult = await readOnlyRun("git", ["-C", executorRoot, "rev-parse", "HEAD"], {
     timeoutMs: 10_000,
@@ -506,9 +575,12 @@ async function runReadOnlyPreflight({
   );
 
   check(
-    "git: candidato (origin/main) disponível",
+    targetSha ? "git: SHA autorizado disponível e fast-forward" : "git: candidato (origin/main) disponível",
     candidateCommit !== null,
-    candidateCommit ?? "origin/main não encontrado localmente (o rollout não faz fetch automático)",
+    candidateCommit
+      ? `${String(candidateCommit).slice(0, 8)} (${targetSha ? "SHA autorizado" : "origin/main"})`
+      : candidateError ??
+          "origin/main não encontrado localmente (o rollout não faz fetch automático)",
   );
 
   let fastForward = null;
@@ -588,10 +660,16 @@ async function runReadOnlyPreflight({
     (sum, project) => sum + Object.keys(project.containers ?? {}).length,
     0,
   );
+  const protectedNames = Array.isArray(config.protectedContainers)
+    ? config.protectedContainers
+    : (config.projects ?? []).map((item) => item.name);
+  const missingProtected = missingProtectedContainers(config, snapshot);
   check(
-    "projetos: containers inspecionados",
-    config.projects.length === 0 || containerCount > 0,
-    `${containerCount} container(s) de ${config.projects.length} projeto(s)`,
+    "projetos: containers protegidos inspecionados",
+    protectedNames.length === 0 || (containerCount > 0 && missingProtected.length === 0),
+    missingProtected.length > 0
+      ? `ausente(s): ${missingProtected.join(", ")}`
+      : `${containerCount} container(s) de ${protectedNames.length} protegido(s)`,
   );
 
   // ---------------------------------------------------------------- 5) Recursos
@@ -695,17 +773,25 @@ function safeParseJson(raw) {
 /**
  * Monta o plano (o que SERIA feito). Não executa nada.
  */
-async function planRollout({ config, run, now = new Date() }) {
+async function planRollout({ config, run, now = new Date(), targetSha = null }) {
   const { targetRepoRoot, executorRoot } = resolveRoots(config);
   const git = await inspectGitState({ cwd: targetRepoRoot, run });
   const migrations = listMigrations({ repoRoot: targetRepoRoot });
   const backupName = `core-pre-update-${timestamp(now)}.db`;
   const activeDeployCheck = await countActiveDeploys({ dbPath: config.coreDbPath, run });
   const activeDeploys = activeDeployCheck.ok ? activeDeployCheck.count : null;
-  const candidateResult = await run("git", ["-C", targetRepoRoot, "rev-parse", "--verify", "origin/main"], {
-    timeoutMs: 10_000,
-  });
-  const candidateCommit = candidateResult.code === 0 ? candidateResult.stdout.trim() || null : null;
+  let candidateCommit = null;
+  let candidateError = null;
+  if (targetSha) {
+    const verified = await verifyCommitInRepo({ repoRoot: targetRepoRoot, targetSha, run });
+    candidateCommit = verified.ok ? verified.sha : null;
+    candidateError = verified.ok ? null : verified.reason;
+  } else {
+    const candidateResult = await run("git", ["-C", targetRepoRoot, "rev-parse", "--verify", "origin/main"], {
+      timeoutMs: 10_000,
+    });
+    candidateCommit = candidateResult.code === 0 ? candidateResult.stdout.trim() || null : null;
+  }
   const executorCommitResult = await run("git", ["-C", executorRoot, "rev-parse", "HEAD"], {
     timeoutMs: 10_000,
   });
@@ -721,6 +807,8 @@ async function planRollout({ config, run, now = new Date() }) {
       branch: git.branch,
       commit: git.commit,
       candidateCommit,
+      authorizedSha: targetSha ? String(targetSha).trim().toLowerCase() : null,
+      candidateError,
       detached: git.branch === null || git.branch === "HEAD",
     },
     git: {
@@ -792,8 +880,11 @@ async function executeRollout({
   sleep = defaultSleep,
   waitConfig: waitConfigOverride = null,
   healthConfig: healthConfigOverride = null,
+  targetSha = null,
 }) {
   const startedAt = new Date();
+  const requestedSha = targetSha ?? config.targetSha ?? null;
+  let authorizedSha = null;
   const stages = [];
   const { targetRepoRoot, executorRoot } = resolveRoots(config);
   const state = {
@@ -803,6 +894,7 @@ async function executeRollout({
     previousCommit: null,
     previousBranch: null,
     candidateCommit: null,
+    authorizedCommit: null,
     backupPath: null,
     projectIntegrityCheck: null,
     error: null,
@@ -931,13 +1023,19 @@ async function executeRollout({
       // dry-run com erro em vez de acontecer de verdade.
       const executed = [];
       const { run: readOnlyRun } = createReadOnlyRunner({ run, executed });
-      const plan = await planRollout({ config, run: readOnlyRun, now });
+      const plan = await planRollout({
+        config,
+        run: readOnlyRun,
+        now,
+        targetSha: requestedSha,
+      });
       state.executorCommit = plan.executor.commit;
       state.previousCommit = plan.git.commit;
       state.targetPreviousCommit = plan.git.commit;
       state.previousBranch = plan.git.branch;
       state.candidateCommit = plan.target.candidateCommit;
       state.targetCandidateCommit = plan.target.candidateCommit;
+      state.authorizedCommit = requestedSha ? String(requestedSha).trim().toLowerCase() : null;
 
       const preflight = await runReadOnlyPreflight({
         config,
@@ -946,6 +1044,7 @@ async function executeRollout({
         executed,
         readResources,
         resourceProvider,
+        targetSha: requestedSha,
       });
       state.status = "dry-run";
       log(`[rollout] dry-run: ${preflight.checks.length} verificação(ões) somente leitura concluída(s)`);
@@ -963,14 +1062,68 @@ async function executeRollout({
       };
     }
 
+    // ---------------------------------------------------------------- identidade exata
+    // Aplicação SEMPRE exige SHA completo e existente no repositório local.
+    if (!requestedSha) {
+      throw new Error(
+        "SHA autorizado ausente: a aplicação exige --target-sha com 40 caracteres hexadecimais.",
+      );
+    }
+    authorizedSha = normalizeFullSha(requestedSha);
+    let identity = await verifyCommitInRepo({
+      repoRoot: targetRepoRoot,
+      targetSha: authorizedSha,
+      run,
+    });
+    if (!identity.ok && identity.code === "COMMIT_NOT_FOUND") {
+      // O commit pode ter sido criado depois da checagem de status. Busca
+      // exatamente o objeto autorizado (nunca a ponta móvel da branch).
+      const exactFetch = await run(
+        "git",
+        ["-C", targetRepoRoot, "fetch", "--no-tags", "origin", authorizedSha],
+        { cwd: targetRepoRoot, timeoutMs: 120_000 },
+      );
+      if (exactFetch.code !== 0) {
+        throw new Error(
+          `objeto Git do commit autorizado não existe localmente e o fetch exato falhou: ${authorizedSha}`,
+        );
+      }
+      identity = await verifyCommitInRepo({
+        repoRoot: targetRepoRoot,
+        targetSha: authorizedSha,
+        run,
+      });
+    }
+    if (!identity.ok) throw new Error(identity.reason);
+
+    const verifyHead = async (context) => {
+      const head = await run("git", ["-C", targetRepoRoot, "rev-parse", "HEAD"], {
+        cwd: targetRepoRoot,
+        timeoutMs: 10_000,
+      });
+      const actual = String(head.stdout ?? "").trim().toLowerCase();
+      if (head.code !== 0 || actual !== authorizedSha) {
+        throw new Error(
+          `HEAD divergiu do SHA autorizado ${context}: esperado ${authorizedSha}, obtido ${actual || "desconhecido"}`,
+        );
+      }
+    };
+
     // ---------------------------------------------------------------- preflight
-    const plan = await planRollout({ config, run, now });
+    const plan = await planRollout({ config, run, now, targetSha: authorizedSha });
+    if (plan.target.candidateError || plan.target.candidateCommit !== authorizedSha) {
+      throw new Error(
+        plan.target.candidateError ??
+          `o candidato resolvido (${String(plan.target.candidateCommit).slice(0, 8)}) diverge do SHA autorizado`,
+      );
+    }
     state.executorCommit = plan.executor.commit;
     state.previousCommit = plan.git.commit;
     state.targetPreviousCommit = plan.git.commit;
     state.previousBranch = plan.git.branch;
-    state.candidateCommit = plan.target.candidateCommit;
-    state.targetCandidateCommit = plan.target.candidateCommit;
+    state.candidateCommit = authorizedSha;
+    state.targetCandidateCommit = authorizedSha;
+    state.authorizedCommit = authorizedSha;
 
     // Metadados ESTRUTURADOS do update (o painel e o job persistido usam
     // isto): commit do executor, commit anterior do alvo, branch e candidato.
@@ -978,7 +1131,8 @@ async function executeRollout({
       meta("executorCommit", plan.executor.commit);
       meta("previousCommit", plan.git.commit);
       meta("previousBranch", plan.git.branch);
-      meta("candidateCommit", plan.target.candidateCommit);
+      meta("candidateCommit", authorizedSha);
+      meta("authorizedCommit", authorizedSha);
     } catch {
       /* metadados são best effort */
     }
@@ -1012,13 +1166,8 @@ async function executeRollout({
     lockPath = lock.path;
     record("lock", "ok", lockPath);
 
-    // ---------------------------------------------------------------- mesatta antes
-    const mesattaBefore = await checkMesattaHealth({ url: config.mesattaHealthUrl, run });
-    if (!mesattaBefore.ok) {
-      record("mesatta-before", "failed", mesattaBefore.reason);
-      throw new Error(`health público do Mesatta falhou antes da atualização: ${config.mesattaHealthUrl}`);
-    }
-    record("mesatta-before", "ok", config.mesattaHealthUrl ?? "não configurado");
+    // ---------------------------------------------------------------- health externo (before)
+    await runExternalHealthPhase({ phase: "before", config, run, record, log });
 
     // ---------------------------------------------------------------- barreira + drain
     // A barreira usa o MESMO deploy-worker.lock do Core. Só depois de
@@ -1079,22 +1228,16 @@ async function executeRollout({
       );
     }
 
-    // Fast-forward OBRIGATÓRIO: o candidato (origin/main) precisa ser
-    // descendente do HEAD atual do alvo. Nunca há reset nem merge - se não
-    // for fast-forward, o checkout alvo não é tocado.
-    if (!state.candidateCommit) {
-      throw new Error(
-        "origin/main não encontrado no checkout alvo (o rollout não faz fetch automático): nada foi alterado.",
-      );
-    }
+    // Fast-forward OBRIGATÓRIO até o SHA autorizado. Nunca reset/merge de
+    // outro commit; se o HEAD atual não for ancestral, nada é alterado.
     const ancestor = await run(
       "git",
-      ["-C", targetRepoRoot, "merge-base", "--is-ancestor", String(git.commit), String(state.candidateCommit)],
+      ["-C", targetRepoRoot, "merge-base", "--is-ancestor", String(git.commit), authorizedSha],
       { timeoutMs: 15_000 },
     );
     if (ancestor.code !== 0) {
       throw new Error(
-        `fast-forward obrigatório: ${String(state.candidateCommit).slice(0, 8)} (origin/main) não é descendente de ` +
+        `fast-forward obrigatório: ${authorizedSha.slice(0, 8)} (SHA autorizado) não é descendente de ` +
           `${String(git.commit).slice(0, 8)} (HEAD do alvo). O checkout alvo não será alterado ` +
           "(nem reset, nem merge).",
       );
@@ -1119,6 +1262,10 @@ async function executeRollout({
 
     // ---------------------------------------------------------------- snapshot before
     snapshotBefore = await captureProjectSnapshot({ projects: config.projects, run, now });
+    const missingBefore = missingProtectedContainers(config, snapshotBefore);
+    if (missingBefore.length > 0) {
+      throw new Error(`container(s) protegido(s) ausente(s) antes da atualização: ${missingBefore.join(", ")}`);
+    }
     record("snapshot-before", "ok", `${Object.keys(snapshotBefore.projects).length} projeto(s) inspecionado(s)`);
     log(formatSnapshotSummary(snapshotBefore));
 
@@ -1139,22 +1286,42 @@ async function executeRollout({
     record("core-backup", "ok", `${backup.path} (${backup.bytes} bytes)`);
 
     // ---------------------------------------------------------------- git update
-    // O pull acontece NO CHECKOUT ALVO, com a branch explícita - nunca no
-    // repositório do executor (que pode ser um worktree detached).
-    const pull = await run("git", ["-C", targetRepoRoot, "pull", "--ff-only", "origin", targetBranch], {
-      cwd: targetRepoRoot,
-      timeoutMs: 120_000,
-    });
-    if (pull.code !== 0) {
-      throw new Error(`git pull falhou: ${pull.stderr.trim() || pull.stdout.trim()}`);
+    // Busca e avança para o SHA EXATO autorizado. Nunca `git pull` de branch
+    // móvel: se a branch remota avançar agora, este rollout não a segue.
+    const fetch = await run(
+      "git",
+      ["-C", targetRepoRoot, "fetch", "--no-tags", "origin", authorizedSha],
+      { cwd: targetRepoRoot, timeoutMs: 120_000 },
+    );
+    if (fetch.code !== 0) {
+      throw new Error(
+        `fetch do SHA autorizado ${authorizedSha.slice(0, 8)} falhou: ${String(fetch.stderr || fetch.stdout).trim()}`,
+      );
     }
+    const advance = await run(
+      "git",
+      ["-C", targetRepoRoot, "merge", "--ff-only", "--no-edit", authorizedSha],
+      { cwd: targetRepoRoot, timeoutMs: 120_000 },
+    );
+    if (advance.code !== 0) {
+      throw new Error(
+        `fast-forward até o SHA autorizado falhou: ${String(advance.stderr || advance.stdout).trim()}`,
+      );
+    }
+    targetUpdated = true;
     const candidate = await run("git", ["-C", targetRepoRoot, "rev-parse", "HEAD"], {
       cwd: targetRepoRoot,
     });
-    state.candidateCommit = candidate.stdout.trim();
-    state.targetCandidateCommit = state.candidateCommit;
-    targetUpdated = true;
-    record("git-update", "ok", String(state.candidateCommit).slice(0, 8));
+    const actualHead = String(candidate.stdout ?? "").trim().toLowerCase();
+    if (candidate.code !== 0 || actualHead !== authorizedSha) {
+      throw new Error(
+        `HEAD divergiu do SHA autorizado: esperado ${authorizedSha}, obtido ${actualHead || "desconhecido"}`,
+      );
+    }
+    state.candidateCommit = authorizedSha;
+    state.targetCandidateCommit = authorizedSha;
+    state.authorizedCommit = authorizedSha;
+    record("git-update", "ok", authorizedSha.slice(0, 8));
 
     // ---------------------------------------------------------------- artefatos
     // Snapshot (cópia) dos artefatos do Core ANTES do install/build: é o que
@@ -1224,6 +1391,8 @@ async function executeRollout({
     // VPS, o npm roda com omit=dev e o `tsc` simplesmente não existe
     // (build de packages/shared-types falha com "tsc: not found"). A flag é
     // local ao comando - não mexemos no NODE_ENV global nem no .npmrc.
+    await verifyHead("antes do npm ci");
+
     const lockfilePath = path.join(targetRepoRoot, "package-lock.json");
     if (!fs.existsSync(lockfilePath)) {
       throw new Error(
@@ -1258,6 +1427,10 @@ async function executeRollout({
       );
     }
     record("toolchain-check", "ok", toolchain.found.join(", "));
+
+    // O HEAD precisa continuar no SHA autorizado imediatamente antes de
+    // qualquer build (outro processo/rollout não pode ter mexido no alvo).
+    await verifyHead("antes do build");
 
     // ---------------------------------------------------------------- worktree
     // `npm ci` não deve alterar arquivo versionado. Se alterou (lockfile
@@ -1324,6 +1497,9 @@ async function executeRollout({
     }
     record("web-assets", "ok", ".next/static e public/ copiados para o standalone");
 
+    // Nenhum commit diferente pode seguir para migration/restart.
+    await verifyHead("após o build");
+
     // ---------------------------------------------------------------- migration
     const migrate = await run("npx", ["prisma", "migrate", "deploy"], {
       cwd: path.join(targetRepoRoot, "apps", "api"),
@@ -1350,12 +1526,7 @@ async function executeRollout({
     }
     record("permissions", "ok", ".env e dev.db com 600");
 
-    const mesattaDuring = await checkMesattaHealth({ url: config.mesattaHealthUrl, run });
-    if (!mesattaDuring.ok) {
-      record("mesatta-during", "failed", mesattaDuring.reason);
-      throw new Error("health público do Mesatta falhou durante a atualização (antes do restart do Core)");
-    }
-    record("mesatta-during", "ok", config.mesattaHealthUrl ?? "não configurado");
+    await runExternalHealthPhase({ phase: "during", config, run, record, log });
 
     // ---------------------------------------------------------------- pm2 (só o Core)
     const pm2 = await run("pm2", ["restart", ...config.pm2Apps], { cwd: targetRepoRoot, timeoutMs: 120_000 });
@@ -1401,12 +1572,7 @@ async function executeRollout({
       `API e web respondendo (API em ${apiHealth.elapsedSec}s, web em ${webHealth.elapsedSec}s)`,
     );
 
-    const mesattaAfter = await checkMesattaHealth({ url: config.mesattaHealthUrl, run });
-    if (!mesattaAfter.ok) {
-      record("mesatta-after", "failed", mesattaAfter.reason);
-      throw new Error("health público do Mesatta falhou após o restart do Core");
-    }
-    record("mesatta-after", "ok", config.mesattaHealthUrl ?? "não configurado");
+    await runExternalHealthPhase({ phase: "after", config, run, record, log });
 
     // ---------------------------------------------------------------- snapshot after + comparação
     const snapshotAfter = await captureProjectSnapshot({ projects: config.projects, run, now });
@@ -1571,7 +1737,7 @@ async function executeRollout({
  * 3) Falha DEPOIS do restart de PM2: o Core pode estar com a versão nova
  *    (ou quebrada). Antes do rebuild, os recursos são reavaliados. Se não
  *    há folga, o rebuild é ADIADO: registra RECOVERY_REQUIRED/CRITICAL,
- *    não reinicia container de projeto e não sacrifica Mesatta para
+ *    não reinicia container de projeto e não sacrifica a produção para
  *    recuperar o painel.
  *
  * Swap nunca justifica: a produção Docker tem prioridade sobre o Core.
@@ -1865,7 +2031,7 @@ async function rollbackCore({
 
   // 2) Recursos: o rebuild só começa quando o host tem folga. A espera é
   //    LIMITADA (mesmo mecanismo do rollout) - se não normalizar, a
-  //    recuperação é adiada (nunca se pressiona Mesatta para o Core).
+  //    recuperação é adiada (nunca se pressiona a produção para o Core).
   const resourcesWait = await waitForSafeResources({
     readHost: () => readHost({ run }),
     thresholds: limits,

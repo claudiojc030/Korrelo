@@ -6,7 +6,7 @@
  * Quando o rollout é interrompido DEPOIS do git update, o código no disco
  * pode ser o novo enquanto o Core em execução é o antigo. Um rollback
  * "de verdade" exigiria recompilar - e recompilar sob pressão de recursos
- * ameaça os projetos de produção (Mesatta tem prioridade sobre o painel).
+ * ameaça os containers protegidos (produção tem prioridade sobre o painel).
  *
  * Estratégia escolhida:
  * - antes do install/build, copiar (NÃO mover) os artefatos do Core que o

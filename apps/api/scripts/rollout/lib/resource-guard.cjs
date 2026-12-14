@@ -3,8 +3,8 @@
 /**
  * GUARDA DE RECURSOS do rollout do Core.
  *
- * O rollout roda `npm install` e três builds NA MESMA VPS que hospeda os
- * projetos de produção (Mesatta, Mongo, Evolution API, Postgres, Redis).
+ * O rollout roda `npm ci` e três builds NA MESMA VPS que hospeda os
+ * containers protegidos da instalação.
  * Já houve incidente de forte pressão do host durante build: o objetivo
  * aqui é que a atualização do Core NUNCA sacrifice os projetos.
  *
@@ -26,9 +26,9 @@ const os = require("node:os");
  *
  * memRequiredMb = 1200
  *   O build do Core pode chegar a ~1 GB de heap (teto definido abaixo). Com
- *   1.2 GB disponíveis, sobram ~1.3 GB para Mesatta + Mongo + Evolution +
- *   Postgres + Redis + PM2 + SO. Abaixo disso, o build competiria com os
- *   projetos e o box entraria em swap.
+ *   1.2 GB disponíveis, sobram ~1.3 GB para os containers protegidos +
+ *   PM2 + SO. Abaixo disso, o build competiria com os projetos e o box
+ *   entraria em swap.
  *
  * swapUsedMaxMb = 512
  *   Sinal AUXILIAR (não bloqueia sozinho): o Linux mantém páginas antigas em

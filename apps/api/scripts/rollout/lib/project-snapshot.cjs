@@ -1,8 +1,8 @@
 "use strict";
 
 /**
- * Snapshot READ-ONLY dos containers de projeto (Mesatta, Evolution) antes e
- * depois do rollout do Korrelo.
+ * Snapshot READ-ONLY dos containers protegidos antes e depois do rollout
+ * do Korrelo.
  *
  * O rollout do Korrelo NÃO pode alterar nenhum container de projeto. Este
  * snapshot é a PROVA disso: se qualquer campo comparado mudar, o rollout é

@@ -41,14 +41,16 @@ const {
   inspectTargetRepo,
 } = require("./lib/rollout.cjs");
 const { parseArgs, USAGE } = require("./lib/cli-args.cjs");
-const { applyMarker, parseMarker, sanitizeReason, updateJob } = require("./lib/self-update-job.cjs");
+const { applyMarker, parseMarker, sanitizeReason, updateJob, readJob } = require("./lib/self-update-job.cjs");
+const { normalizeFullSha } = require("./lib/update-identity.cjs");
 const {
   resolveWorkerPaths,
   resolveCoreDatabasePath,
+  verifyCoreProcessEnvironment,
 } = require("./lib/core-runtime.cjs");
+const { loadInstallConfig } = require("./lib/install-config.cjs");
 
 const EXECUTOR_ROOT = path.resolve(__dirname, "..", "..", "..", "..");
-const CONFIG_PATH = path.join(EXECUTOR_ROOT, "apps", "api", "scripts", "rollout", "rollout.config.json");
 
 /**
  * Arquivo do job de self-update (quando este rollout foi disparado pelo
@@ -60,8 +62,10 @@ const CONFIG_PATH = path.join(EXECUTOR_ROOT, "apps", "api", "scripts", "rollout"
  */
 const JOB_FILE = (() => {
   const argv = process.argv.slice(2);
-  const index = argv.indexOf("--job-file");
-  if (index >= 0 && argv[index + 1]) return argv[index + 1];
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === "--job-file" && argv[index + 1]) return argv[index + 1];
+    if (argv[index].startsWith("--job-file=")) return argv[index].slice("--job-file=".length);
+  }
   return process.env.KORRELO_SELF_UPDATE_JOB_FILE || null;
 })();
 /** Aplica um marcador (STEP/DONE/META) ao job persistido. */
@@ -112,38 +116,85 @@ function failJob(reason) {
  * A config dos projetos vem SEMPRE do executor (a versão nova). O alvo só
  * define ONDE o Git, o banco do Core, o build e a migration acontecem.
  */
-function loadConfig({ executorRoot, repoRoot }) {
+function resolveConfiguredPath(value, targetRepoRoot, fallback) {
+  if (!value) return fallback;
+  if (value === "~") return os.homedir();
+  if (value.startsWith("~/") || value.startsWith("~\\")) return path.join(os.homedir(), value.slice(2));
+  return path.isAbsolute(value) ? path.normalize(value) : path.resolve(targetRepoRoot, value);
+}
+
+function loadConfig({ executorRoot, repoRoot, targetSha = null, effectiveEnv = null }) {
   const base = defaultConfig(executorRoot);
-  let file = {};
-  try {
-    file = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
-  } catch {
-    file = {};
-  }
   const targetRepoRoot = path.resolve(repoRoot ?? executorRoot);
-  const coreEnvPath = path.join(targetRepoRoot, "apps", "api", ".env");
+  // process.env é o ambiente do executor; effectiveEnv (quando fornecido
+  // pela verificação do processo PM2) é o ambiente EFETIVO do Core.
+  const env = effectiveEnv ?? process.env;
+  const install = loadInstallConfig({
+    coreRoot: targetRepoRoot,
+    env,
+    home: os.homedir(),
+  });
+  const installConfig = install.config;
+  const coreEnvPath = resolveConfiguredPath(
+    installConfig.paths?.coreEnvPath,
+    targetRepoRoot,
+    path.join(targetRepoRoot, "apps", "api", ".env"),
+  );
   const workerPaths = resolveWorkerPaths({
     coreRoot: targetRepoRoot,
     coreEnvPath,
-    env: process.env,
+    env,
   });
   const database = resolveCoreDatabasePath({
     coreRoot: targetRepoRoot,
     coreEnvPath,
-    env: process.env,
+    env,
   });
+  const stateDirValue =
+    typeof env.KORRELO_STATE_DIR === "string" && env.KORRELO_STATE_DIR.trim()
+      ? env.KORRELO_STATE_DIR.trim()
+      : path.join(os.homedir(), ".korrelo");
+  const stateDir = path.isAbsolute(stateDirValue)
+    ? path.normalize(stateDirValue)
+    : path.resolve(path.join(targetRepoRoot, "apps", "api"), stateDirValue);
 
   return {
     ...base,
-    ...file,
     executorRoot,
     targetRepoRoot,
     // alias de compatibilidade: o alvo é o "repoRoot" do rollout.
     repoRoot: targetRepoRoot,
     coreDbPath: database.databasePath,
     coreEnvPath,
-    coreBackupDir: path.join(os.homedir(), "korrelo-backups"),
-    artifactBackupDir: path.join(os.homedir(), "korrelo-artifact-backups"),
+    coreBackupDir: resolveConfiguredPath(
+      installConfig.paths?.coreBackupDir,
+      targetRepoRoot,
+      path.join(os.homedir(), "korrelo-backups"),
+    ),
+    artifactBackupDir: resolveConfiguredPath(
+      installConfig.paths?.artifactBackupDir,
+      targetRepoRoot,
+      path.join(os.homedir(), "korrelo-artifact-backups"),
+    ),
+    statusDir: resolveConfiguredPath(
+      installConfig.paths?.statusDir,
+      targetRepoRoot,
+      path.join(os.homedir(), ".korrelo", "rollouts"),
+    ),
+    stateDir,
+    pm2Apps: installConfig.pm2Apps,
+    apiHealthUrl: installConfig.apiHealthUrl,
+    webHealthUrl: installConfig.webHealthUrl,
+    protectedContainers: [...installConfig.protectedContainers],
+    // compatibilidade interna: snapshot usa a lista de projetos/containers.
+    projects: installConfig.protectedContainers.map((name) => ({ name })),
+    healthChecks: installConfig.healthChecks,
+    targetSha: targetSha ? String(targetSha).trim().toLowerCase() : null,
+    installConfig: {
+      source: install.source,
+      configPath: install.configPath,
+      exists: install.exists,
+    },
     // O lock da barreira é o MESMO do worker; não deriva do drain.
     workerLockPath: workerPaths.workerLockPath,
     drainFilePath: workerPaths.drainPath,
@@ -317,10 +368,71 @@ async function main() {
     process.exit(1);
   }
 
-  const config = loadConfig({ executorRoot: EXECUTOR_ROOT, repoRoot: args.repoRoot });
+  if (args.mode === "apply") {
+    if (!args.targetSha) {
+      console.error(
+        "[rollout] ERRO: --apply exige --target-sha <SHA completo de 40 hex>; nada foi executado.",
+      );
+      failJob("SHA autorizado ausente para aplicação");
+      process.exit(1);
+    }
+    try {
+      args.targetSha = normalizeFullSha(args.targetSha);
+    } catch (error) {
+      console.error(`[rollout] ERRO: ${error.message}`);
+      failJob(error.message);
+      process.exit(1);
+    }
+    if (JOB_FILE) {
+      const job = readJob(JOB_FILE);
+      if (!job || !job.authorizedCommit) {
+        console.error(
+          "[rollout] ERRO: job de self-update sem authorizedCommit verificável (job antigo); nada foi executado.",
+        );
+        failJob("job de self-update sem SHA autorizado");
+        process.exit(1);
+      }
+      let jobSha;
+      try {
+        jobSha = normalizeFullSha(job.authorizedCommit);
+      } catch {
+        jobSha = null;
+      }
+      if (jobSha !== args.targetSha) {
+        console.error(
+          "[rollout] ERRO: SHA autorizado do job diverge do --target-sha; nada foi executado.",
+        );
+        failJob("SHA autorizado do job diverge do executor");
+        process.exit(1);
+      }
+    }
+  }
+
+  const config = loadConfig({
+    executorRoot: EXECUTOR_ROOT,
+    repoRoot: args.repoRoot,
+    targetSha: args.targetSha ?? null,
+  });
 
   console.log(`[rollout] executor: ${config.executorRoot}`);
   console.log(`[rollout] checkout alvo: ${config.targetRepoRoot} (branch=${target.branch ?? "detached"})`);
+  console.log(`[rollout] config da instalação: ${config.installConfig?.source ?? "defaults"}${config.installConfig?.exists ? ` (${config.installConfig.configPath})` : ""}`);
+
+  // O executor (SSH/self-update) não pode usar banco/lock/drain/estado
+  // diferentes do processo Core ativo no PM2. Falha ou divergência bloqueia.
+  if (args.mode === "apply" || args.mode === "dry-run") {
+    const coreEnvCheck = await verifyCoreProcessEnvironment({
+      coreRoot: config.targetRepoRoot,
+      coreEnvPath: config.coreEnvPath,
+      config,
+      run,
+    });
+    if (!coreEnvCheck.ok) {
+      console.error(`[rollout] ERRO: ${coreEnvCheck.reason}. Nada foi executado.`);
+      failJob(coreEnvCheck.reason);
+      process.exit(1);
+    }
+  }
 
   if (args.mode === "apply" && target.detached) {
     console.error(
@@ -333,7 +445,7 @@ async function main() {
 
   // ------------------------------------------------------------------ --plan
   if (args.mode === "plan") {
-    const plan = await planRollout({ config, run });
+    const plan = await planRollout({ config, run, targetSha: args.targetSha ?? null });
     printPlan(plan);
     if (plan.git.dirty) {
       console.log("");
@@ -356,6 +468,7 @@ async function main() {
       run,
       log: (line) => console.log(line),
       dryRun: true,
+      targetSha: args.targetSha ?? null,
     });
     const report = result.preflight;
     if (!report) {
@@ -388,6 +501,7 @@ async function main() {
   const result = await executeRollout({
     config,
     run,
+    targetSha: args.targetSha,
     log: (line) => console.log(line),
     // Marcadores de progresso no formato que a UI do Korrelo consome
     // (o botão "Atualizar agora" mostra a barra de progresso e o log).
@@ -417,7 +531,7 @@ async function main() {
         console.error("");
         console.error(`[${result.rollback.status}] ${result.rollback.reason}`);
         console.error(
-          "Os containers de produção (Mesatta, Mongo, Evolution, Postgres, Redis) NÃO foram tocados.",
+          "Os containers de projeto não foram tocados.",
         );
       } else {
         console.error(

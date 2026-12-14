@@ -366,18 +366,12 @@ e reinicia só o PM2 do Core.
 > `~/.korrelo/self-update/` e pode ser consultado depois
 > (`GET /monitoring/self-update/current`).
 
-**Jeito manual** (via SSH, ex. pra rodar antes de o botão existir na sua instalação):
+**Jeito manual** (via SSH): use o mesmo executor seguro, com o SHA completo
+autorizado — não rode `git pull`/build/migration soltos.
 
 ```bash
 cd korrelo
-git pull
-npm ci --include=dev
-npm run build --workspace=packages/shared-types
-npm run build --workspace=apps/api
-npm run build --workspace=apps/web
-cp -r apps/web/.next/static apps/web/.next/standalone/apps/web/.next/static
-(cd apps/api && npx prisma migrate deploy)
-pm2 restart ecosystem.config.js
+bash scripts/rollout-korrelo.sh --apply --target-sha <SHA_COMPLETO_40_HEX>
 ```
 
 #### Health do Core após o restart (aguarda a API subir)
@@ -417,18 +411,69 @@ bash scripts/rollout-korrelo.sh --plan
 # 2. Dry-run REAL: todas as verificações somente leitura, nada é alterado
 bash scripts/rollout-korrelo.sh
 
-# 3. Executa de verdade
-bash scripts/rollout-korrelo.sh --apply
+# 3. Executa de verdade (SHA completo de 40 hex obrigatório)
+bash scripts/rollout-korrelo.sh --apply --target-sha <SHA_COMPLETO_40_HEX>
 ```
+
+O `--apply` exige `--target-sha` com SHA completo de 40 hex. O executor busca
+esse objeto exato (`git fetch --no-tags origin <sha>`), valida existência e
+ancestralidade e avança com `git merge --ff-only`, sem `git pull` de branch
+móvel. O HEAD é reconferido antes do `npm ci`, antes dos builds e no fim; se
+outro commit aparecer, o rollout falha e não segue. O botão "Atualizar agora"
+usa o mesmo caminho e o servidor valida o candidato remoto atual: se a branch
+avançar, a UI recarrega e pede nova confirmação.
+
+#### Configuração local da instalação (fora do Git)
+
+Os defaults versionados em `apps/api/scripts/rollout/rollout.config.json` são
+genéricos (sem nomes de containers, URLs ou projetos particulares). A
+configuração de cada instalação vive fora do repositório em
+`~/.korrelo/install-config.json` (ou no caminho de `KORRELO_INSTALL_CONFIG`).
+O exemplo completo está em
+`apps/api/scripts/rollout/rollout.config.example.json`.
+
+Campos: `version: 1`, `protectedContainers`, `healthChecks` (`id`, `url`,
+`required`, `timeoutMs`, `phases: ["before","during","after"]`), `pm2Apps`,
+`apiHealthUrl`, `webHealthUrl` e `paths` opcionais (`coreEnvPath`,
+`coreBackupDir`, `artifactBackupDir`, `statusDir`). Schema é estrito: campo
+desconhecido, URL inválida, ID duplicado, fase/timeout inválido, JSON
+ilegível ou permissão frouxa no POSIX bloqueiam o rollout. Configuração
+explícita ausente também bloqueia. O arquivo local não é alterado pelo
+update nem pelo rollback.
+
+Migração de uma instalação antiga (procedimento do dono da VPS; faça backup
+do arquivo legado antes de atualizar; não é executado automaticamente):
+
+```bash
+# 1. Dry-run: valida e mostra a configuração normalizada equivalente
+node scripts/ops/migrate-install-config.cjs \
+  --from <checkout-antigo>/apps/api/scripts/rollout/rollout.config.json \
+  --dry-run
+# 2. Grava a config local com modo 0600 (não sobrescreve config diferente)
+node scripts/ops/migrate-install-config.cjs \
+  --from <checkout-antigo>/apps/api/scripts/rollout/rollout.config.json \
+  --apply
+```
+
+A migração converte `projects` em `protectedContainers` e campos legados
+`*HealthUrl` externos em `healthChecks` obrigatórios nas três fases. A
+descoberta automática de containers é apenas uma avaliação futura; não há
+auto-descoberta nesta versão.
+
+Antes de `--apply`/dry-run, o executor compara o ambiente usado com o processo
+Core efetivo no PM2 (`DATABASE_URL`, `KORRELO_LOCK_DIR`, `KORRELO_DRAIN_FILE`,
+`KORRELO_STATE_DIR`, `pm_cwd`, usuário e status do app). Divergência ou
+impossibilidade de consultar o PM2 bloqueia sem alterar nada, e os erros
+mostram apenas nomes de campos/caminhos operacionais, nunca valores completos.
 
 O dry-run (padrão) é uma verificação de verdade, só de leitura: checa Git
 (branch, commit, working tree, remoto e candidato local), o banco do Core
 (existe, `sqlite3` acessível, jobs `DeployJob` em andamento, migrations
 presentes), o host (disco, memória, Docker acessível, PM2 observável, health
-da API e do web) e tira um snapshot REAL dos containers dos projetos
-(Mesatta app + Mongo, Evolution app + Postgres + Redis) com Container ID,
-imagem, StartedAt, RestartCount, memória, swap, restart policy, health,
-redes, portas e mounts.
+da API e do web), os healthchecks externos configurados e tira um snapshot
+REAL dos `protectedContainers` configurados (com Container ID, imagem,
+StartedAt, RestartCount, memória, swap, restart policy, health, redes, portas
+e mounts). Container protegido configurado mas ausente bloqueia.
 
 Ele **não escreve nada**: sem lock, sem drain, sem backup, sem `git pull`,
 sem `npm ci`/`build`, sem migration, sem `chmod`, sem restart de PM2,
@@ -439,7 +484,7 @@ com erro em vez de acontecer.
 #### Guarda de recursos (proteger a produção durante o build)
 
 O `npm ci` e os três builds (`shared-types` → `api` → `web`) rodam na
-mesma VPS que hospeda Mesatta, Mongo, Evolution API, Postgres e Redis. Para
+mesma VPS que hospeda os containers protegidos da instalação. Para
 não sacrificar a produção, o rollout:
 
 1. mede os recursos **read-only** antes do `npm ci`;
@@ -610,25 +655,27 @@ node /tmp/korrelo-rollout-preview/apps/api/scripts/rollout/rollout.cjs \
 # rollout de verdade (o alvo é atualizado, o executor não)
 node /tmp/korrelo-rollout-preview/apps/api/scripts/rollout/rollout.cjs \
   --repo-root /home/korrelo/korrelo \
-  --apply
+  --apply --target-sha <SHA_COMPLETO_40_HEX>
 
 # o wrapper repassa os argumentos
-bash scripts/rollout-korrelo.sh --repo-root /home/korrelo/korrelo --apply
+bash scripts/rollout-korrelo.sh --repo-root /home/korrelo/korrelo \
+  --apply --target-sha <SHA_COMPLETO_40_HEX>
 ```
 
 O que o `--repo-root` garante:
 
-- o **alvo** é quem é atualizado: `git status/branch/pull`, banco do Core
+- o **alvo** é quem é atualizado: Git, banco do Core
   (`<alvo>/apps/api/prisma/dev.db`), `.env`, `npm ci`, builds, migration,
   `chmod` e rollback acontecem todos no alvo;
-- o **executor** (onde o `rollout.cjs` está) fornece o código, as libs e o
-  `rollout.config.json` — a config nova nunca é lida do alvo antigo;
-- `previousCommit` é o HEAD do **alvo** e `candidateCommit` é o
-  `origin/main` do **alvo**; o update só acontece se for fast-forward
-  (nunca há `reset` nem `merge`);
-- o `git pull` sempre nomeia o alvo e a branch (`git -C <alvo> pull --ff-only
-  origin <branch>`) — checkout em detached HEAD é recusado antes de qualquer
-  escrita;
+- o **executor** (onde o `rollout.cjs` está) fornece o código e as libs; a
+  configuração particular da instalação vem do arquivo local fora do Git
+  (`~/.korrelo/install-config.json` ou `KORRELO_INSTALL_CONFIG`);
+- `previousCommit` é o HEAD do **alvo** e `candidateCommit`/`authorizedCommit`
+  é o SHA completo autorizado, que precisa existir e ser descendente do HEAD
+  do alvo (fast-forward obrigatório);
+- o update busca o SHA exato (`git -C <alvo> fetch --no-tags origin <sha>`) e
+  avança com `git -C <alvo> merge --ff-only --no-edit <sha>` — nunca `git
+  pull` de branch móvel; checkout em detached HEAD é recusado;
 - o rollback volta o **alvo** ao `previousCommit` (rebuild, assets e restart
   só do Core) — e, se faltarem recursos, **não** compila à força (ver
   "Rollout consciente dos recursos");
@@ -657,9 +704,14 @@ O que ele garante:
   **falha crítica** (o script não "conserta" nada — investigue);
 - **reinicia só o PM2 do Core** (`korrelo-api` e `korrelo-web`);
 - **drena o worker de deploy** durante a janela e libera no fim;
-- em caso de falha, **volta o Core ao commit anterior** (rebuild + restart
-  do PM2 do Core). As migrations são aditivas: a versão anterior ignora as
-  colunas novas, então não há revert de schema.
+- em caso de falha, **volta o Core ao commit anterior** (restauração rápida
+  por artefatos quando possível, sem rebuild sob pressão; senão rebuild +
+  restart do PM2 do Core). As migrations são aditivas: a versão anterior
+  ignora as colunas novas, então não há revert de schema;
+- **não restaura SQLite automaticamente** (o backup pré-update é preservado
+  para decisão manual), mantém snapshots/backups e, em recuperação adiada ou
+  pendente, mantém o drain bloqueando até liberação explícita; containers
+  protegidos nunca são tocados.
 
 O status do último rollout fica em `~/.korrelo/rollouts/last.json` (e em
 `GET /api/rollout/status`).
