@@ -186,23 +186,27 @@ export function computeEffectiveProductionLimit(params: {
   let requiresExplicitConfirmation = false;
   let note: string | null = null;
 
-  if (admin && admin > floor) {
-    // Admin pediu MAIS memória: permitido (dentro do teto).
-    effective = clamp(admin, config.minContainerMb, config.maxContainerMb);
-    source = "admin";
-  } else if (admin && admin < floor && params.isRunning) {
-    if (params.adminReductionApproved === true) {
-      // O admin AUTORIZOU a redução explicitamente: aí sim pode valer.
+  if (admin) {
+    if (admin < observed && params.isRunning) {
+      if (params.adminReductionApproved === true) {
+        // O admin AUTORIZOU a redução explicitamente: aí sim pode valer.
+        effective = clamp(admin, config.minContainerMb, config.maxContainerMb);
+        source = "admin";
+        note = `Limite reduzido para ${effective} MB com autorização explícita do administrador.`;
+      } else {
+        // Admin pediu MENOS memória do que o container tem hoje: em execução,
+        // isso precisa de confirmação explícita. Até lá, mantém o atual.
+        effective = floor;
+        source = "observed";
+        requiresExplicitConfirmation = true;
+        note = `Reduzir de ${observed} MB para ${admin} MB exige confirmação explícita (o container em execução não pode ter a memória diminuída sozinho).`;
+      }
+    } else {
+      // Limite explícito do admin igual/maior que o observado (ou projeto
+      // parado) é permitido. A fórmula calculada não pode transformar um
+      // admin igual ao observado em "redução 256 -> 256".
       effective = clamp(admin, config.minContainerMb, config.maxContainerMb);
       source = "admin";
-      note = `Limite reduzido para ${effective} MB com autorização explícita do administrador.`;
-    } else {
-      // Admin pediu MENOS memória do que o container tem hoje: em execução,
-      // isso precisa de confirmação explícita. Até lá, mantém o atual.
-      effective = floor;
-      source = "observed";
-      requiresExplicitConfirmation = true;
-      note = `Reduzir de ${observed} MB para ${admin} MB exige confirmação explícita (o container em execução não pode ter a memória diminuída sozinho).`;
     }
   } else if (params.isGrandfathered) {
     note = `Projeto adotado: limite de produção preservado em ${observed} MB (a fórmula nova daria ${params.calculatedLimitMb} MB).`;

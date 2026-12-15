@@ -106,6 +106,37 @@ describe("grandfathering - limite de produção", () => {
     expect(result.note).toContain("confirmação explícita");
   });
 
+  it("admin igual ao observado não é tratado como redução mesmo se a fórmula calculada for maior", () => {
+    const result = computeEffectiveProductionLimit({
+      observedLimitMb: 256,
+      adminLimitMb: 256,
+      calculatedLimitMb: 1024,
+      isRunning: true,
+      isGrandfathered: false,
+      config: CONFIG,
+    });
+
+    expect(result.effectiveLimitMb).toBe(256);
+    expect(result.source).toBe("admin");
+    expect(result.requiresExplicitConfirmation).toBe(false);
+    expect(result.note ?? "").not.toContain("Reduzir de 256");
+  });
+
+  it("admin entre o observado e a fórmula calculada mantém o limite explícito sem confirmação", () => {
+    const result = computeEffectiveProductionLimit({
+      observedLimitMb: 256,
+      adminLimitMb: 512,
+      calculatedLimitMb: 1024,
+      isRunning: true,
+      isGrandfathered: false,
+      config: CONFIG,
+    });
+
+    expect(result.effectiveLimitMb).toBe(512);
+    expect(result.source).toBe("admin");
+    expect(result.requiresExplicitConfirmation).toBe(false);
+  });
+
   it("com a autorização explícita, a redução passa a valer", () => {
     const result = computeEffectiveProductionLimit({
       observedLimitMb: 1757,
