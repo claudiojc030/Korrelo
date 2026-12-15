@@ -110,6 +110,7 @@ function normalizeLegacyConfig(raw) {
     "apiHealthUrl",
     "webHealthUrl",
     "paths",
+    "update",
     "notes",
   ]);
   for (const key of Object.keys(raw)) {
@@ -148,6 +149,7 @@ function normalizeLegacyConfig(raw) {
     }
   }
   if (raw.paths !== undefined) out.paths = raw.paths;
+  if (raw.update !== undefined) out.update = raw.update;
   if (Array.isArray(raw.notes)) out.notes = raw.notes;
   return out;
 }
@@ -167,6 +169,7 @@ function validateConfig(input) {
     "apiHealthUrl",
     "webHealthUrl",
     "paths",
+    "update",
     "notes",
   ]);
   for (const key of Object.keys(raw)) {
@@ -222,6 +225,33 @@ function validateConfig(input) {
     }
   }
 
+  let update;
+  if (raw.update !== undefined) {
+    if (!isPlainObject(raw.update)) throw fail("update deve ser objeto");
+    const allowedUpdate = new Set(["channel", "trustedTagSigners"]);
+    for (const key of Object.keys(raw.update)) {
+      if (!allowedUpdate.has(key)) throw fail(`update contém campo desconhecido: ${key}`);
+    }
+    const channel = raw.update.channel ?? "stable";
+    if (channel !== "stable" && channel !== "candidate") {
+      throw fail("update.channel deve ser stable ou candidate");
+    }
+    const signersRaw = raw.update.trustedTagSigners ?? [];
+    if (!Array.isArray(signersRaw)) throw fail("update.trustedTagSigners deve ser lista");
+    const trustedTagSigners = [];
+    for (const signer of signersRaw) {
+      if (typeof signer !== "string" || !signer.trim() || signer.length > 512 || signer.includes("\u0000")) {
+        throw fail("update.trustedTagSigners contém valor inválido");
+      }
+      const normalized = signer.replace(/\s+/g, "").toUpperCase();
+      if (!/^[0-9A-F]{40}$|^[0-9A-F]{64}$/.test(normalized)) {
+        throw fail("update.trustedTagSigners deve conter fingerprints OpenPGP completos (40 ou 64 hex)");
+      }
+      if (!trustedTagSigners.includes(normalized)) trustedTagSigners.push(normalized);
+    }
+    update = { channel, trustedTagSigners };
+  }
+
   return {
     version: 1,
     protectedContainers,
@@ -230,6 +260,7 @@ function validateConfig(input) {
     apiHealthUrl,
     webHealthUrl,
     ...(Object.keys(paths).length > 0 ? { paths } : {}),
+    ...(update ? { update } : {}),
   };
 }
 

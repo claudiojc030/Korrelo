@@ -38,6 +38,14 @@ export interface SelfUpdateJob {
   authorizedCommit?: string | null;
   /** Branch do checkout alvo antes do update. */
   previousBranch: string | null;
+  /** Metadados da release verificada (tag/versão/canal) antes do rollout. */
+  previousVersion?: string | null;
+  targetVersion?: string | null;
+  targetTag?: string | null;
+  targetChannel?: string | null;
+  targetSummary?: string | null;
+  securityUpdate?: boolean | null;
+  requiresMigrations?: boolean | null;
   currentStage: string | null;
   /** 0-100 */
   progress: number;

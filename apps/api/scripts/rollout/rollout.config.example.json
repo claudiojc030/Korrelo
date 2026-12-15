@@ -11,10 +11,16 @@
     "artifactBackupDir": "~/korrelo-artifact-backups",
     "statusDir": "~/.korrelo/rollouts"
   },
+  "update": {
+    "channel": "stable",
+    "trustedTagSigners": []
+  },
   "notes": [
     "Exemplo genérico. Copie para ~/.korrelo/install-config.json e ajuste à instalação.",
     "protectedContainers: nomes exatos dos containers que serão apenas inspecionados antes/depois.",
     "healthChecks: { id, url, required, timeoutMs, phases: [before|during|after] }.",
+    "update.channel: stable (padrão) ou candidate (exige configuração local explícita).",
+    "update.trustedTagSigners: fingerprints/chaves confiáveis de tags assinadas; nunca geradas automaticamente.",
     "Nunca versione a configuração particular da instalação."
   ]
 }

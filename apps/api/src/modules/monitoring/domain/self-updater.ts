@@ -18,6 +18,13 @@ export interface SelfUpdateStatus {
   candidateCommit?: string | null;
   authorizedCommit?: string | null;
   previousBranch?: string | null;
+  previousVersion?: string | null;
+  targetVersion?: string | null;
+  targetTag?: string | null;
+  targetChannel?: string | null;
+  targetSummary?: string | null;
+  securityUpdate?: boolean | null;
+  requiresMigrations?: boolean | null;
   recoveryStatus?: string | null;
   /** true quando o runner foi interrompido (processo morto). */
   interrupted?: boolean;

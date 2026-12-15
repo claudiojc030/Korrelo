@@ -200,6 +200,7 @@ export class ScriptSelfUpdater implements SelfUpdater {
     //    arbitrário; se a branch remota avançou, exige nova confirmação.
     // ------------------------------------------------------------------
     let authorizedCommit: string;
+    let releaseStatus: Awaited<ReturnType<UpdateChecker["check"]>> | null = null;
     if (this.updateChecker) {
       let status: Awaited<ReturnType<UpdateChecker["check"]>>;
       try {
@@ -209,10 +210,21 @@ export class ScriptSelfUpdater implements SelfUpdater {
           "Não foi possível resolver o candidato remoto atual; atualização recusada.",
         );
       }
-      if (!status.checked || !status.remoteCommit) {
+      releaseStatus = status;
+      if (!status.checked || !status.updateAvailable || !status.remoteCommit) {
         throw new ConflictException(
-          "Não foi possível resolver o candidato remoto atual; atualização recusada.",
+          status.reason
+            ? `Atualização recusada: ${status.reason}`
+            : "Não foi possível resolver o candidato remoto atual; atualização recusada.",
         );
+      }
+      if (status.compatibility && status.compatibility.compatible === false) {
+        throw new ConflictException(
+          `Atualização recusada por incompatibilidade: ${status.compatibility.reasons.join("; ")}`,
+        );
+      }
+      if (status.channel !== undefined && status.channel !== "stable" && status.channel !== "candidate") {
+        throw new ConflictException("Canal de atualização inválido; atualização recusada.");
       }
       const remote = requireFullSha(status.remoteCommit, "Candidato remoto");
       if (targetSha !== undefined && targetSha !== null) {
@@ -258,6 +270,14 @@ export class ScriptSelfUpdater implements SelfUpdater {
       ...createSelfUpdateJob(this.newJobId()),
       authorizedCommit,
       candidateCommit: authorizedCommit,
+      previousCommit: releaseStatus?.currentCommit ?? null,
+      previousVersion: releaseStatus?.installedVersion ?? null,
+      targetVersion: releaseStatus?.availableVersion ?? null,
+      targetTag: releaseStatus?.availableTag ?? null,
+      targetChannel: releaseStatus?.channel ?? null,
+      targetSummary: releaseStatus?.summary ?? null,
+      securityUpdate: releaseStatus?.securityUpdate ?? null,
+      requiresMigrations: releaseStatus?.requiresMigrations ?? null,
     };
     // Persistido ANTES de drenar/spawnar: o runner e qualquer recuperação
     // posterior leem o SHA exato autorizado do job.
@@ -455,6 +475,13 @@ export class ScriptSelfUpdater implements SelfUpdater {
       candidateCommit: job.candidateCommit,
       authorizedCommit: job.authorizedCommit ?? null,
       previousBranch: job.previousBranch,
+      previousVersion: job.previousVersion ?? null,
+      targetVersion: job.targetVersion ?? null,
+      targetTag: job.targetTag ?? null,
+      targetChannel: job.targetChannel ?? null,
+      targetSummary: job.targetSummary ?? null,
+      securityUpdate: job.securityUpdate ?? null,
+      requiresMigrations: job.requiresMigrations ?? null,
       recoveryStatus: job.recoveryStatus,
       interrupted: job.status === "interrupted",
       // Observabilidade (novo): o operador vê se está EXECUTANDO ou

@@ -169,6 +169,78 @@ describe("rollout - proteções na API", () => {
     expect(String(args)).toContain(FULL_SHA);
   });
 
+  it("persiste versão/tag/canal/resumo/segurança/migrations verificados no job antes do spawn", async () => {
+    const drained: string[] = [];
+    const checker = {
+      check: async () => ({
+        checked: true,
+        currentCommit: "1".repeat(40),
+        remoteCommit: FULL_SHA,
+        commitsBehind: 2,
+        updateAvailable: true,
+        installedVersion: "1.0.0",
+        installedTag: "v1.0.0",
+        availableVersion: "1.2.0-rc.1",
+        availableTag: "v1.2.0-rc.1",
+        channel: "candidate",
+        summary: "Resumo verificado",
+        securityUpdate: true,
+        requiresMigrations: true,
+        compatibility: { compatible: true, minFromVersion: "1.0.0", node: ">=22", reasons: [] },
+      }),
+    };
+    const repo = new FileSelfUpdateJobRepository();
+    const updater = new ScriptSelfUpdater(fakeQueue({ drained }), repo, checker as never);
+    mockedSpawn.mockImplementation(() => ({ unref: () => undefined, pid: 4321 }) as never);
+
+    const result = await updater.start(FULL_SHA);
+    const job = await repo.findById(result.jobId);
+    expect(job?.authorizedCommit).toBe(FULL_SHA);
+    expect(job?.previousCommit).toBe("1".repeat(40));
+    expect(job?.previousVersion).toBe("1.0.0");
+    expect(job?.targetVersion).toBe("1.2.0-rc.1");
+    expect(job?.targetTag).toBe("v1.2.0-rc.1");
+    expect(job?.targetChannel).toBe("candidate");
+    expect(job?.targetSummary).toBe("Resumo verificado");
+    expect(job?.securityUpdate).toBe(true);
+    expect(job?.requiresMigrations).toBe(true);
+    const status = await updater.getStatus();
+    expect(status.targetVersion).toBe("1.2.0-rc.1");
+    expect(status.targetChannel).toBe("candidate");
+  });
+
+  it("recusa candidato bloqueado/incompatível mesmo se veio SHA preenchido", async () => {
+    const blocked = {
+      check: async () => ({
+        checked: true,
+        currentCommit: "1".repeat(40),
+        remoteCommit: FULL_SHA,
+        commitsBehind: 2,
+        updateAvailable: false,
+        reason: "tag sem assinatura confiável",
+      }),
+    };
+    const repo = new FileSelfUpdateJobRepository();
+    const updater = new ScriptSelfUpdater(fakeQueue(), repo, blocked as never);
+    await expect(updater.start(FULL_SHA)).rejects.toMatchObject({ status: 409 });
+    expect(mockedSpawn).not.toHaveBeenCalled();
+    expect(await repo.list()).toHaveLength(0);
+
+    const incompatible = {
+      check: async () => ({
+        checked: true,
+        currentCommit: "1".repeat(40),
+        remoteCommit: FULL_SHA,
+        commitsBehind: 2,
+        updateAvailable: true,
+        compatibility: { compatible: false, minFromVersion: "2.0.0", node: ">=22", reasons: ["incompatível"] },
+      }),
+    };
+    const updater2 = new ScriptSelfUpdater(fakeQueue(), repo, incompatible as never);
+    await expect(updater2.start(FULL_SHA)).rejects.toMatchObject({ status: 409 });
+    expect(mockedSpawn).not.toHaveBeenCalled();
+  });
+
   it("candidato remoto mudou: exige nova confirmação (409) e não dispara nada", async () => {
     const other = "b".repeat(40);
     const checker = { check: async () => ({ checked: true, currentCommit: "1".repeat(40), remoteCommit: other, commitsBehind: 1, updateAvailable: true }) };
