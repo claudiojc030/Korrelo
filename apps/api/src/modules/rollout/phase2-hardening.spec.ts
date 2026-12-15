@@ -851,6 +851,7 @@ function makeRunner(
         return { code: 0, stdout: "app-a\n", stderr: "" };
       }
       if (real.args[0] === "inspect") {
+        if (options.emptyDocker) return { code: 1, stdout: "", stderr: "No such object" };
         const name = String(real.args[real.args.length - 1]);
         return {
           code: 0,

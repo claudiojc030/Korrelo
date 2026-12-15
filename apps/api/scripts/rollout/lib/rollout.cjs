@@ -429,16 +429,37 @@ async function verifyRollbackHealth({ config, run, log = () => {}, healthConfig,
   return { ok: true, reason: null, steps };
 }
 
-function missingProtectedContainers(config, snapshot) {
-  const names = Array.isArray(config.protectedContainers)
+function protectedContainerNames(config) {
+  return Array.isArray(config.protectedContainers)
     ? config.protectedContainers
     : (config.projects ?? []).map((item) => item.name);
-  const missing = [];
-  for (const name of names) {
-    const project = snapshot?.projects?.[name];
-    if (!project || !project.containers || !project.containers[name]) missing.push(name);
+}
+
+function inspectedContainerNames(snapshot) {
+  const names = new Set();
+  for (const project of Object.values(snapshot?.projects ?? {})) {
+    for (const [name, info] of Object.entries(project?.containers ?? {})) {
+      if (info && typeof info === "object" && typeof info.id === "string" && info.id.trim()) {
+        names.add(name);
+      }
+    }
   }
-  return missing;
+  return names;
+}
+
+function missingProtectedContainers(config, snapshot) {
+  const inspected = inspectedContainerNames(snapshot);
+  return protectedContainerNames(config).filter((name) => !inspected.has(name));
+}
+
+function snapshotInspectionErrors(snapshot) {
+  return Array.isArray(snapshot?.errors) ? snapshot.errors : [];
+}
+
+function formatSnapshotInspectionErrors(snapshot) {
+  return snapshotInspectionErrors(snapshot)
+    .map((error) => `${error.project ?? "?"}/${error.container ?? "-"}: ${error.message ?? "inspeção inválida"}`)
+    .join("; ");
 }
 
 /**
@@ -767,16 +788,23 @@ async function runReadOnlyPreflight({
     (sum, project) => sum + Object.keys(project.containers ?? {}).length,
     0,
   );
-  const protectedNames = Array.isArray(config.protectedContainers)
-    ? config.protectedContainers
-    : (config.projects ?? []).map((item) => item.name);
+  const protectedNames = protectedContainerNames(config);
   const missingProtected = missingProtectedContainers(config, snapshot);
+  const snapshotErrors = snapshotInspectionErrors(snapshot);
   check(
     "projetos: containers protegidos inspecionados",
-    protectedNames.length === 0 || (containerCount > 0 && missingProtected.length === 0),
+    protectedNames.length === 0 ||
+      (snapshotErrors.length === 0 && containerCount > 0 && missingProtected.length === 0),
     missingProtected.length > 0
       ? `ausente(s): ${missingProtected.join(", ")}`
-      : `${containerCount} container(s) de ${protectedNames.length} protegido(s)`,
+      : snapshotErrors.length > 0
+        ? `inspeção incompleta/ambígua: ${formatSnapshotInspectionErrors(snapshot)}`
+        : `${containerCount} container(s) de ${protectedNames.length} protegido(s)`,
+  );
+  check(
+    "projetos: inspeção Docker completa",
+    snapshotErrors.length === 0,
+    snapshotErrors.length > 0 ? formatSnapshotInspectionErrors(snapshot) : "ok",
   );
 
   // ---------------------------------------------------------------- 5) Recursos
@@ -839,6 +867,7 @@ async function runReadOnlyPreflight({
       webHealthUrl: config.webHealthUrl,
     },
     projects: snapshot.projects,
+    projectSnapshotErrors: snapshotErrors,
     problems,
     checks,
     rolloutResourceCheck: {
@@ -1382,6 +1411,12 @@ async function executeRollout({
 
     // ---------------------------------------------------------------- snapshot before
     snapshotBefore = await captureProjectSnapshot({ projects: config.projects, run, now });
+    const snapshotErrorsBefore = snapshotInspectionErrors(snapshotBefore);
+    if (snapshotErrorsBefore.length > 0) {
+      throw new Error(
+        `inspeção de containers incompleta ou ambígua antes da atualização: ${formatSnapshotInspectionErrors(snapshotBefore)}`,
+      );
+    }
     const missingBefore = missingProtectedContainers(config, snapshotBefore);
     if (missingBefore.length > 0) {
       throw new Error(`container(s) protegido(s) ausente(s) antes da atualização: ${missingBefore.join(", ")}`);
@@ -2516,6 +2551,8 @@ module.exports = {
   STAGE_PERCENT,
   FORBIDDEN_DOCKER_COMMANDS,
   READ_ONLY_COMMANDS,
+  missingProtectedContainers,
+  protectedContainerNames,
   isReadOnlyCommand,
   gitSubcommand,
   createReadOnlyRunner,

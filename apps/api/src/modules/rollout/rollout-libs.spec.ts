@@ -274,7 +274,10 @@ describe("rollout - snapshot dos projetos (read-only)", () => {
         if (args[0] === "ps") {
           return { code: 0, stdout: "korrelo-mesatta-8452004c\nkorrelo-mesatta-8452004c-db-1\n", stderr: "" };
         }
-        return { code: 0, stdout: inspectPayload(inspectOptions), stderr: "" };
+        const name = String(args[args.length - 1] ?? "");
+        const payload = JSON.parse(inspectPayload(inspectOptions));
+        payload.Name = `/${name}`;
+        return { code: 0, stdout: JSON.stringify(payload), stderr: "" };
       },
     });
   }
