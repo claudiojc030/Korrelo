@@ -645,7 +645,15 @@ async function runReadOnlyPreflight({
   const readHost =
     readResources ??
     ((opts) =>
-      readHostResources({ ...opts, provider: resourceProvider ?? realResourceProvider, thresholds })
+      readHostResources({
+        ...opts,
+        provider: resourceProvider ?? realResourceProvider,
+        thresholds,
+        // O dry-run é diagnóstico: mede swap/PSI reais com o mesmo provider
+        // do resource-guard mesmo quando a swap usada está abaixo do limite
+        // (que no apply dispensa a amostragem). Thresholds não mudam.
+        measureSwapActivity: true,
+      })
     );
 
   const check = (name, ok, detail) => {

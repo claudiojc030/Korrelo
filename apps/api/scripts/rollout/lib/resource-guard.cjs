@@ -293,7 +293,12 @@ const realResourceProvider = {
  *
  * `provider` permite injetar as métricas (usado nos testes).
  */
-async function readHostResources({ run, provider = realResourceProvider, thresholds = null } = {}) {
+async function readHostResources({
+  run,
+  provider = realResourceProvider,
+  thresholds = null,
+  measureSwapActivity = null,
+} = {}) {
   const limits = thresholds ?? readThresholds();
   const resources = {
     memAvailableMb: null,
@@ -338,9 +343,15 @@ async function readHostResources({ run, provider = realResourceProvider, thresho
   // exatamente aí que a decisão precisa de mais sinal: swap histórica não
   // pode bloquear o build sozinha.
   const swapAboveLimit = resources.swapUsedMb !== null && resources.swapUsedMb > limits.swapUsedMaxMb;
-  if (swapAboveLimit) {
-    resources.swapActivity = await provider.getSwapActivity({ sampleMs: limits.swapActivitySampleMs });
-    resources.memoryPressure = await provider.getMemoryPressure();
+  const shouldMeasure =
+    measureSwapActivity === true || (measureSwapActivity !== false && swapAboveLimit);
+  if (shouldMeasure) {
+    if (typeof provider.getSwapActivity === "function") {
+      resources.swapActivity = await provider.getSwapActivity({ sampleMs: limits.swapActivitySampleMs });
+    }
+    if (typeof provider.getMemoryPressure === "function") {
+      resources.memoryPressure = await provider.getMemoryPressure();
+    }
   }
 
   resources.measurable =

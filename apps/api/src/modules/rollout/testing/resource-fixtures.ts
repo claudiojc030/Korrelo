@@ -58,6 +58,12 @@ export function safeResourceProvider(overrides: Partial<ResourceMetrics> = {}) {
     async getDiskFree() {
       return { diskAvailableGb: metrics.diskAvailableGb, diskTotalGb: metrics.diskTotalGb };
     },
+    async getSwapActivity() {
+      return { available: true, swapInDelta: 0, swapOutDelta: 0 };
+    },
+    async getMemoryPressure() {
+      return { available: true, someAvg10: 0, fullAvg10: 0 };
+    },
   };
 }
 

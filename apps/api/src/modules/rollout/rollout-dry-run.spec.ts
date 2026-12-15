@@ -445,4 +445,18 @@ describe("dry-run real do rollout (somente leitura)", () => {
     expect(fs.existsSync(path.join(tmpDir, "rollouts"))).toBe(false);
   });
 
+  it("21) dry-run mede swap/PSI reais pelo resource-guard mesmo com swap abaixo do limite", async () => {
+    const result = await runDryRun();
+
+    expect(result.preflight.rolloutResourceCheck.swapActivity).toMatchObject({
+      available: true,
+      swapInDelta: 0,
+      swapOutDelta: 0,
+    });
+    expect(result.preflight.rolloutResourceCheck.memoryPressure).toMatchObject({
+      available: true,
+      someAvg10: 0,
+      fullAvg10: 0,
+    });
+  });
 });

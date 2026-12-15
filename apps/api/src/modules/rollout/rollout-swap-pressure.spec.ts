@@ -261,6 +261,48 @@ describe("rollout - swap histórica não bloqueia o build; pressão real bloquei
     expect(block).toContain("setTimeout(resolve, ms)");
     expect(block).not.toContain("timer.unref");
   });
+
+  it("15) dry-run força leitura real de swap/PSI mesmo com swap baixa; apply mantém amostragem condicional", async () => {
+    let swapCalls = 0;
+    let psiCalls = 0;
+    const provider = {
+      async getMemInfo() {
+        return { memTotalMb: 4096, memAvailableMb: 3000, swapTotalMb: 2048, swapUsedMb: 0 };
+      },
+      async getLoadAverage() {
+        return [0.1, 0.1, 0.1];
+      },
+      async getDiskFree() {
+        return { diskAvailableGb: 20, diskTotalGb: 40 };
+      },
+      async getSwapActivity() {
+        swapCalls += 1;
+        return { available: true, swapInDelta: 12, swapOutDelta: 34 };
+      },
+      async getMemoryPressure() {
+        psiCalls += 1;
+        return { available: true, someAvg10: 0.25, fullAvg10: 0.01 };
+      },
+    };
+    const run = async () => ({ code: 0, stdout: "", stderr: "" });
+
+    const dry = await guard.readHostResources({
+      run,
+      provider,
+      thresholds: THRESHOLDS,
+      measureSwapActivity: true,
+    });
+    expect(dry.swapActivity).toEqual({ available: true, swapInDelta: 12, swapOutDelta: 34 });
+    expect(dry.memoryPressure).toMatchObject({ available: true, someAvg10: 0.25, fullAvg10: 0.01 });
+    expect(swapCalls).toBe(1);
+    expect(psiCalls).toBe(1);
+
+    const applyPath = await guard.readHostResources({ run, provider, thresholds: THRESHOLDS });
+    expect(applyPath.swapActivity.available).toBe(false);
+    expect(applyPath.memoryPressure.available).toBe(false);
+    expect(swapCalls).toBe(1);
+    expect(psiCalls).toBe(1);
+  });
 });
 
 export {};
