@@ -331,6 +331,75 @@ async function runExternalHealthPhase({ phase, config, run, record, log }) {
   record(`external-${phase}`, "ok", `${checks.length} healthcheck(s) externo(s) verificado(s)`);
 }
 
+/**
+ * Confirma que o Core restaurado está realmente saudável antes de liberar o
+ * drain: API, web, integridade do SQLite do Core e healthchecks externos da
+ * fase "after". Qualquer required/obrigatório falhando mantém o drain.
+ */
+async function verifyRollbackHealth({ config, run, log = () => {}, healthConfig, sleep = defaultSleep }) {
+  const steps = [];
+  const apiHealth = await waitForHealthyEndpoint({
+    url: config.apiHealthUrl,
+    label: "rollback-health: API",
+    run,
+    log,
+    config: healthConfig,
+    sleep,
+  });
+  steps.push({ step: "health-api", code: apiHealth.ok ? 0 : 1, detail: apiHealth.reason ?? null });
+  if (!apiHealth.ok) {
+    return { ok: false, reason: `health da API falhou após rollback: ${apiHealth.reason}`, steps };
+  }
+
+  const webHealth = await waitForHealthyEndpoint({
+    url: config.webHealthUrl,
+    label: "rollback-health: web",
+    run,
+    log,
+    config: healthConfig,
+    sleep,
+  });
+  steps.push({ step: "health-web", code: webHealth.ok ? 0 : 1, detail: webHealth.reason ?? null });
+  if (!webHealth.ok) {
+    return { ok: false, reason: `health do web falhou após rollback: ${webHealth.reason}`, steps };
+  }
+
+  let dbIntegrity;
+  if (!config.coreDbPath) {
+    dbIntegrity = { code: 1, stdout: "", stderr: "caminho do banco do Core ausente" };
+  } else {
+    dbIntegrity = await run("sqlite3", [config.coreDbPath, "PRAGMA integrity_check;"], { timeoutMs: 60_000 });
+  }
+  const dbDetail = String(dbIntegrity.stdout || dbIntegrity.stderr || "").trim();
+  const dbOk = dbIntegrity.code === 0 && dbDetail === "ok";
+  steps.push({ step: "db-integrity", code: dbOk ? 0 : 1, detail: dbOk ? "ok" : dbDetail || "sem resposta" });
+  if (!dbOk) {
+    return {
+      ok: false,
+      reason: `integridade do banco do Core não confirmada após rollback (${dbDetail || "sem resposta"})`,
+      steps,
+    };
+  }
+
+  for (const check of healthChecksForPhase(config, "after")) {
+    const result = await checkExternalHealth({ check, run });
+    steps.push({
+      step: `external-after:${result.id}`,
+      code: result.ok ? 0 : 1,
+      detail: result.reason ?? result.url,
+    });
+    if (result.ok) {
+      log(`[rollout] healthcheck externo "${result.id}" ok após rollback (${result.url})`);
+    } else if (result.required) {
+      return { ok: false, reason: `${result.reason} após rollback`, steps };
+    } else {
+      log(`[rollout] AVISO healthcheck externo opcional "${result.id}" indisponível após rollback (${result.url})`);
+    }
+  }
+
+  return { ok: true, reason: null, steps };
+}
+
 function missingProtectedContainers(config, snapshot) {
   const names = Array.isArray(config.protectedContainers)
     ? config.protectedContainers
@@ -1754,6 +1823,51 @@ async function executeRollout({
           reason: "o checkout alvo não foi atualizado (abortado antes do git update): nada a reverter",
           steps: [],
         };
+
+    // Um rollback só é liberado para o worker se os containers de projeto
+    // continuarem idênticos ao snapshot anterior à atualização. Falha de
+    // leitura ou divergência = recuperação NÃO confirmada (drain mantido).
+    if (rollback.ok === true && snapshotBefore) {
+      try {
+        const snapshotAfterRollback = await captureProjectSnapshot({
+          projects: config.projects,
+          run,
+          now: new Date(),
+        });
+        const comparisonAfterRollback = compareProjectSnapshots(snapshotBefore, snapshotAfterRollback);
+        if (!comparisonAfterRollback.ok) {
+          state.projectIntegrityCheck = "DIVERGENTE";
+          for (const change of comparisonAfterRollback.changes) {
+            log(
+              `[rollout] DIVERGÊNCIA CRÍTICA após rollback: ${change.project}/${change.container} ${change.field}: ` +
+                `${JSON.stringify(change.before)} -> ${JSON.stringify(change.after)}`,
+            );
+          }
+          rollback.ok = false;
+          rollback.critical = true;
+          rollback.deferred = true;
+          rollback.status = "RECOVERY_REQUIRED";
+          rollback.recoveryRequired = true;
+          rollback.reason =
+            "DIVERGÊNCIA CRÍTICA: containers de projeto mudaram durante o rollout/rollback do Core. " +
+            "O Core foi restaurado, mas o drain permanece bloqueado para investigação manual.";
+        } else {
+          state.projectIntegrityCheck = "intacto";
+        }
+      } catch (verifyError) {
+        const detail = verifyError && verifyError.message ? verifyError.message : String(verifyError);
+        state.projectIntegrityCheck = "indeterminado";
+        rollback.ok = false;
+        rollback.critical = true;
+        rollback.deferred = true;
+        rollback.status = "RECOVERY_REQUIRED";
+        rollback.recoveryRequired = true;
+        rollback.reason =
+          `O Core foi restaurado, mas não foi possível confirmar os containers de projeto após o rollback (${detail}). ` +
+          "Drain mantido.";
+      }
+    }
+
     state.rollback = rollback;
     if (rollback.deferred || rollback.status) {
       state.recoveryRequired = rollback.recoveryRequired === true || rollback.status === "RECOVERY_REQUIRED";
@@ -2023,22 +2137,21 @@ async function rollbackCore({
       };
     }
 
-    const health = await waitForHealthyEndpoint({
-      url: config.apiHealthUrl,
-      label: "rollback-fast-health: API",
+    const rollbackHealth = await verifyRollbackHealth({
+      config,
       run,
       log,
-      config: healthSettings,
+      healthConfig: healthSettings,
       sleep,
     });
-    steps.push({ step: "health-api", code: health.ok ? 0 : 1, detail: health.reason ?? null });
-    if (!health.ok) {
+    steps.push(...rollbackHealth.steps);
+    if (!rollbackHealth.ok) {
       return {
         ok: false,
         critical: true,
         status: "RECOVERY_REQUIRED",
         recoveryRequired: true,
-        reason: `restauração rápida: health da API falhou (${health.reason})`,
+        reason: `restauração rápida: ${rollbackHealth.reason}`,
         git: gitRestore,
         steps,
       };
@@ -2137,18 +2250,17 @@ async function rollbackCore({
       };
     }
 
-    const health = await waitForHealthyEndpoint({
-      url: config.apiHealthUrl,
-      label: "rollback-deps-health: API",
+    const rollbackHealth = await verifyRollbackHealth({
+      config,
       run,
       log,
-      config: healthSettings,
+      healthConfig: healthSettings,
       sleep,
     });
-    steps.push({ step: "health-api", code: health.ok ? 0 : 1, detail: health.reason ?? null });
-    if (!health.ok) {
+    steps.push(...rollbackHealth.steps);
+    if (!rollbackHealth.ok) {
       const reason =
-        `Dependências antigas e Git restaurados, mas health da API falhou (${health.reason}); recuperação manual necessária.`;
+        `Dependências antigas e Git restaurados, mas a validação pós-rollback falhou (${rollbackHealth.reason}); recuperação manual necessária.`;
       log(`[rollout] RECOVERY_REQUIRED: ${reason}`);
       return {
         ok: false,
@@ -2310,6 +2422,14 @@ async function rollbackCore({
     timeoutMs: 120_000,
   });
   steps.push({ step: "web-assets", code: assets.code });
+  if (assets.code !== 0) {
+    return {
+      ok: false,
+      reason: "falha ao copiar assets do Next durante o rollback",
+      git: gitRestore,
+      steps,
+    };
+  }
 
   // SOMENTE os processos do Core. Projetos não são tocados.
   const pm2 = await run("pm2", ["restart", ...config.pm2Apps], { cwd: targetRepoRoot, timeoutMs: 120_000 });
@@ -2319,20 +2439,19 @@ async function rollbackCore({
   }
 
   // O Core acabou de reiniciar: o health é polled (mesma estratégia do
-  // rollout). Sem isso, o rollback era marcado como falho só porque a API
-  // ainda não estava escutando - e o recovery "concluído" era perdido.
-  const health = await waitForHealthyEndpoint({
-    url: config.apiHealthUrl,
-    label: "rollback-health: API",
+  // rollout), incluindo web, integridade do SQLite e healthchecks externos.
+  const rollbackHealth = await verifyRollbackHealth({
+    config,
     run,
     log,
-    config: healthSettings,
+    healthConfig: healthSettings,
     sleep,
   });
-  steps.push({ step: "health-api", code: health.ok ? 0 : 1, detail: health.reason ?? null });  if (!health.ok) {
+  steps.push(...rollbackHealth.steps);
+  if (!rollbackHealth.ok) {
     return {
       ok: false,
-      reason: `health da API falhou após rollback: ${health.reason}`,
+      reason: rollbackHealth.reason,
       git: gitRestore,
       steps,
     };

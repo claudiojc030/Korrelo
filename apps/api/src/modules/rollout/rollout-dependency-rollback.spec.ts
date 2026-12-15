@@ -106,10 +106,15 @@ describe("rollout - recuperação após mudança de lockfile", () => {
   function makeRunner(options: {
     buildFails?: boolean;
     healthFails?: boolean;
+    webHealthFails?: boolean;
+    dbIntegrityFails?: boolean;
+    projectMutatesOnRollback?: boolean;
     deleteDependencySnapshotOnInstall?: boolean;
   } = {}) {
     let head = C1;
     let pm2Restarts = 0;
+    let backupDone = false;
+    let backupPath: string | null = null;
     const run = async (command: string, args: string[] = [], opts: { cwd?: string } = {}): Promise<RunResult> => {
       const rawCall = { command, args, cwd: opts.cwd };
       calls.push(rawCall);
@@ -144,11 +149,23 @@ describe("rollout - recuperação após mudança de lockfile", () => {
       if (real.command === "sqlite3") {
         const sql = String(real.args.find((a) => String(a).includes("DeployJob")) ?? real.args[1] ?? "");
         if (sql.startsWith(".backup")) {
+          backupDone = true;
           const dest = /'([^']+)'/.exec(sql)?.[1];
-          if (dest) fs.writeFileSync(dest, "backup");
+          if (dest) {
+            backupPath = dest;
+            fs.writeFileSync(dest, "backup");
+          }
           return { code: 0, stdout: "", stderr: "" };
         }
-        if (sql.startsWith("PRAGMA integrity_check")) return { code: 0, stdout: "ok\n", stderr: "" };
+        if (sql.startsWith("PRAGMA integrity_check")) {
+          const target = String(real.args[0] ?? "");
+          const fails = options.dbIntegrityFails && backupDone && target !== backupPath;
+          return {
+            code: 0,
+            stdout: fails ? "database disk image is malformed\n" : "ok\n",
+            stderr: "",
+          };
+        }
         const dbArg = real.args.find((a) => String(a).endsWith(".db")) ?? "db";
         return { code: 0, stdout: `0|${dbArg}\n`, stderr: "" };
       }
@@ -191,11 +208,32 @@ describe("rollout - recuperação após mudança de lockfile", () => {
       if (real.command === "npx") return { code: 0, stdout: "", stderr: "" };
       if (real.command === "chmod") return { code: 0, stdout: "", stderr: "" };
       if (real.command === "docker") {
-        if (real.args[0] === "ps") return { code: 0, stdout: "", stderr: "" };
+        if (real.args[0] === "ps") {
+          return { code: 0, stdout: options.projectMutatesOnRollback ? "app-lab\n" : "", stderr: "" };
+        }
+        if (real.args[0] === "inspect" && options.projectMutatesOnRollback) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              Name: "/app-lab",
+              Id: pm2Restarts >= 1 ? "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              Config: { Image: "app:old" },
+              HostConfig: { Memory: 1073741824, MemorySwap: 0, RestartPolicy: { Name: "unless-stopped" } },
+              NetworkSettings: { Networks: { default: {} }, Ports: {} },
+              Mounts: [],
+              RestartCount: 0,
+              State: { Status: "running", Running: true, StartedAt: "2026-01-01T00:00:00Z" },
+            }),
+            stderr: "",
+          };
+        }
         return { code: 0, stdout: "", stderr: "" };
       }
       if (real.command === "curl") {
         const url = String(real.args[real.args.length - 1] ?? "");
+        if (options.webHealthFails && url.includes("3000")) {
+          return { code: 7, stdout: "", stderr: "web health falhou" };
+        }
         if (options.healthFails && url.includes("3001") && pm2Restarts < 2) {
           return { code: 7, stdout: "", stderr: "falhou" };
         }
@@ -313,5 +351,48 @@ describe("rollout - recuperação após mudança de lockfile", () => {
       .map((c) => unwrap(c))
       .filter((c) => c.command === "npm" && c.args[0] === "run");
     expect(builds).toHaveLength(1);
+  });
+
+  it("rollback com web não saudável NÃO confirma recuperação e mantém o drain", async () => {
+    const fixture = makeRunner({ buildFails: true, webHealthFails: true });
+    const result = await runRollout(fixture.run);
+
+    expect(result.ok).toBe(false);
+    expect(result.rollback?.ok).toBe(false);
+    expect(result.rollback?.status).toBe("RECOVERY_REQUIRED");
+    expect(result.rollback?.reason).toContain("health do web");
+    expect(result.state.recoveryRequired).toBe(true);
+    expect(fs.existsSync(makeConfig().drainFilePath)).toBe(true);
+    // Dependências antigas foram restauradas mesmo com o health falhando no fim.
+    expect(fs.readFileSync(path.join(repoRoot, "node_modules", "old-dep", "marker.txt"), "utf-8")).toBe("old-node-modules");
+  });
+
+  it("rollback com integridade do SQLite não confirmada mantém o drain", async () => {
+    const fixture = makeRunner({ buildFails: true, dbIntegrityFails: true });
+    const result = await runRollout(fixture.run);
+
+    expect(result.ok).toBe(false);
+    expect(result.rollback?.ok).toBe(false);
+    expect(result.rollback?.status).toBe("RECOVERY_REQUIRED");
+    expect(result.rollback?.reason).toContain("integridade do banco do Core");
+    expect(fs.existsSync(makeConfig().drainFilePath)).toBe(true);
+  });
+
+  it("divergência de container de projeto após rollback mantém o drain", async () => {
+    const fixture = makeRunner({ buildFails: true, projectMutatesOnRollback: true });
+    const result = await runRollout(fixture.run, {
+      config: {
+        ...makeConfig(),
+        projects: [{ name: "app-lab" }],
+        protectedContainers: ["app-lab"],
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.rollback?.ok).toBe(false);
+    expect(result.rollback?.status).toBe("RECOVERY_REQUIRED");
+    expect(result.rollback?.reason).toContain("DIVERGÊNCIA CRÍTICA");
+    expect(result.state.projectIntegrityCheck).toBe("DIVERGENTE");
+    expect(fs.existsSync(makeConfig().drainFilePath)).toBe(true);
   });
 });
