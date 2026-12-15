@@ -162,6 +162,34 @@ const STAGE_PERCENT = {
   complete: 100,
 };
 
+/**
+ * Caches incrementais do TypeScript (tsbuildinfo) ficam fora do Git e podem
+ * descrever o candidato reprovado que falhou no rollout. Se o rollback
+ * restaura dist/node_modules mas mantém esse cache, um próximo build do mesmo
+ * candidato acha que nada mudou e não reemite o JS — deixando dist antigo no
+ * lugar do código novo. Limpamos antes de todo build/rollback para forçar
+ * emissão determinística a partir da árvore atual.
+ */
+const INCREMENTAL_BUILD_INFO = [
+  "apps/api/tsconfig.tsbuildinfo",
+  "apps/api/tsconfig.build.tsbuildinfo",
+  "apps/web/tsconfig.tsbuildinfo",
+  "packages/shared-types/tsconfig.tsbuildinfo",
+];
+
+function clearIncrementalBuildCaches(targetRepoRoot) {
+  let removed = 0;
+  for (const relative of INCREMENTAL_BUILD_INFO) {
+    try {
+      fs.rmSync(path.join(targetRepoRoot, relative), { force: true });
+      removed += 1;
+    } catch {
+      /* cache é best effort; ausência não é erro */
+    }
+  }
+  return removed;
+}
+
 function resolvePath(value, home = os.homedir()) {
   if (!value) return value;
   if (value.startsWith("~/")) return path.join(home, value.slice(2));
@@ -1592,6 +1620,9 @@ async function executeRollout({
     // ESTRICTAMENTE SEQUENCIAL: shared-types -> API -> web. Nunca em
     // paralelo (o build do web é o mais pesado e não pode competir com os
     // outros nem com os projetos).
+    // Limpa caches incrementais que possam ter sobrado de um candidato
+    // anterior: o build precisa emitir a partir da árvore Git atual.
+    clearIncrementalBuildCaches(targetRepoRoot);
     for (const [id, workspace] of [
       ["build-shared", "packages/shared-types"],
       ["build-api", "apps/api"],
@@ -2119,6 +2150,7 @@ async function rollbackCore({
         steps,
       };
     }
+    clearIncrementalBuildCaches(targetRepoRoot);
 
     const pm2 = await run("pm2", ["restart", ...config.pm2Apps], {
       cwd: targetRepoRoot,
@@ -2202,6 +2234,7 @@ async function rollbackCore({
       code: artifactsRestore.code,
       detail: artifactsRestore.detail,
     });
+    clearIncrementalBuildCaches(targetRepoRoot);
 
     if (!gitRestore.ok || !depRestore.ok || artifactsRestore.code !== 0) {
       const reasons = [
@@ -2369,6 +2402,7 @@ async function rollbackCore({
 
   // 3) Rebuild sequencial (com nice/heap). Os recursos são reavaliados
   //    antes de cada build: se a condição piorar, o rebuild para.
+  clearIncrementalBuildCaches(targetRepoRoot);
   for (const workspace of ["packages/shared-types", "apps/api", "apps/web"]) {
     const stepWait = await waitForSafeResources({
       readHost: () => readHost({ run }),

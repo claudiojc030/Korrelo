@@ -73,3 +73,6 @@ atribui versão oficial sem aprovação do proprietário.
   compose (`up -d --no-build --no-deps --no-recreate` apenas dos serviços de
   banco) antes de staging/promoção, sem recriar bancos existentes nem tocar no
   container da aplicação.
+- Builds do rollout/rollback limpam caches incrementais `*.tsbuildinfo` antes
+  de compilar; sem isso, um cache do candidato reprovado podia fazer o build
+  seguinte reutilizar `dist` antigo e pular a emissão do código novo.

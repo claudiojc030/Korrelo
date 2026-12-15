@@ -115,6 +115,7 @@ describe("rollout - recuperação após mudança de lockfile", () => {
     let pm2Restarts = 0;
     let backupDone = false;
     let backupPath: string | null = null;
+    const observed = { buildInfoAtApiBuild: [] as boolean[] };
     const run = async (command: string, args: string[] = [], opts: { cwd?: string } = {}): Promise<RunResult> => {
       const rawCall = { command, args, cwd: opts.cwd };
       calls.push(rawCall);
@@ -191,6 +192,7 @@ describe("rollout - recuperação após mudança de lockfile", () => {
             return { code: 1, stdout: "", stderr: "build falhou" };
           }
           if (workspace.includes("apps/api")) {
+            observed.buildInfoAtApiBuild.push(fs.existsSync(path.join(repoRoot, "apps", "api", "tsconfig.tsbuildinfo")));
             fs.writeFileSync(path.join(repoRoot, "apps", "api", "dist", "marker.txt"), "new-api-dist");
           }
           if (workspace.includes("packages/shared-types")) {
@@ -248,7 +250,7 @@ describe("rollout - recuperação após mudança de lockfile", () => {
       }
       return { code: 0, stdout: "", stderr: "" };
     };
-    return { run, calls };
+    return { run, calls, observed };
   }
 
   function runRollout(run: any, extra: Record<string, unknown> = {}) {
@@ -275,6 +277,26 @@ describe("rollout - recuperação após mudança de lockfile", () => {
     expect(fs.readFileSync(path.join(repoRoot, "apps", "web", ".next", "server", "marker.txt"), "utf-8")).toBe("new-next");
     const backupDir = path.join(tmpDir, "artifacts");
     expect(fs.readdirSync(backupDir).filter((name: string) => name.startsWith("deps-"))).toHaveLength(0);
+  });
+
+  it("limpa tsbuildinfo incremental obsoleto antes do build (nao pula emissao com dist antigo)", async () => {
+    fs.writeFileSync(path.join(repoRoot, "apps", "api", "tsconfig.tsbuildinfo"), "cache-do-candidato-reprovado");
+    const fixture = makeRunner();
+    const result = await runRollout(fixture.run);
+
+    expect(result.ok).toBe(true);
+    expect(fixture.observed.buildInfoAtApiBuild).toEqual([false]);
+    expect(fs.existsSync(path.join(repoRoot, "apps", "api", "tsconfig.tsbuildinfo"))).toBe(false);
+  });
+
+  it("rollback remove tsbuildinfo incremental deixado pelo candidato reprovado", async () => {
+    fs.writeFileSync(path.join(repoRoot, "apps", "api", "tsconfig.tsbuildinfo"), "cache-do-candidato-reprovado");
+    const fixture = makeRunner({ buildFails: true });
+    const result = await runRollout(fixture.run);
+
+    expect(result.ok).toBe(false);
+    expect(result.rollback?.ok).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, "apps", "api", "tsconfig.tsbuildinfo"))).toBe(false);
   });
 
   it("falha de build restaura node_modules, Next standalone, artefatos e Git antigos sem rebuild", async () => {
