@@ -782,6 +782,24 @@ async function runReadOnlyPreflight({
   check("host: API responde", apiHealth.code === 0, config.apiHealthUrl);
   check("host: web responde", webHealth.code === 0, config.webHealthUrl);
 
+  // Healthchecks externos da fase "before" (mesma checagem read-only do apply).
+  const externalHealth = [];
+  for (const checkConfig of healthChecksForPhase(config, "before")) {
+    const result = await checkExternalHealth({ check: checkConfig, run: readOnlyRun });
+    externalHealth.push(result);
+    if (result.ok) {
+      check(`healthcheck externo "${result.id}"`, true, result.url);
+    } else if (result.required) {
+      check(`healthcheck externo "${result.id}"`, false, result.reason);
+    } else {
+      checks.push({
+        name: `healthcheck externo "${result.id}"`,
+        ok: true,
+        detail: `opcional indisponível (${result.url})`,
+      });
+    }
+  }
+
   // ---------------------------------------------------------------- 4) Projetos
   const snapshot = await captureProjectSnapshot({ projects: config.projects, run: readOnlyRun, now });
   const containerCount = Object.values(snapshot.projects).reduce(
@@ -866,6 +884,7 @@ async function runReadOnlyPreflight({
       apiHealthUrl: config.apiHealthUrl,
       webHealthUrl: config.webHealthUrl,
     },
+    externalHealth,
     projects: snapshot.projects,
     projectSnapshotErrors: snapshotErrors,
     problems,

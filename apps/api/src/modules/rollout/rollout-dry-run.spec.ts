@@ -78,7 +78,14 @@ describe("dry-run real do rollout (somente leitura)", () => {
     return rolloutLib.planRollout(options);
   }
 
-  function makeConfig() {
+  function makeConfig(overrides: Record<string, unknown> = {}) {
+    return {
+      ...makeBaseConfig(),
+      ...overrides,
+    };
+  }
+
+  function makeBaseConfig() {
     return {
       repoRoot: tmpDir,
       coreDbPath: path.join(tmpDir, "dev.db"),
@@ -95,16 +102,23 @@ describe("dry-run real do rollout (somente leitura)", () => {
     };
   }
 
-  function makeRunner(options: { dockerFails?: boolean; healthFails?: boolean } = {}) {
+  function makeRunner(options: {
+    dockerFails?: boolean;
+    healthFails?: boolean;
+    requiredExternalFails?: boolean;
+    optionalExternalFails?: boolean;
+  } = {}) {
     return async (command: string, args: string[] = []): Promise<RunResult> => {
       calls.push({ command, args });
 
       if (command === "git") {
-        if (args[0] === "status") return { code: 0, stdout: "", stderr: "" };
-        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { code: 0, stdout: "main\n", stderr: "" };
-        if (args[0] === "rev-parse" && args[1] === "--verify") return { code: 0, stdout: "af1205a\n", stderr: "" };
-        if (args[0] === "rev-parse") return { code: 0, stdout: "af1205af4c227b07e0c2c7c99858040f6171244a\n", stderr: "" };
-        if (args[0] === "remote") return { code: 0, stdout: "https://github.com/claudiojc030/Korrelo.git\n", stderr: "" };
+        const gitArgs = args[0] === "-C" ? args.slice(2) : args;
+        if (gitArgs[0] === "status") return { code: 0, stdout: "", stderr: "" };
+        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--abbrev-ref") return { code: 0, stdout: "main\n", stderr: "" };
+        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--verify") return { code: 0, stdout: "af1205a\n", stderr: "" };
+        if (gitArgs[0] === "rev-parse") return { code: 0, stdout: "af1205af4c227b07e0c2c7c99858040f6171244a\n", stderr: "" };
+        if (gitArgs[0] === "remote") return { code: 0, stdout: "https://github.com/claudiojc030/Korrelo.git\n", stderr: "" };
+        if (gitArgs[0] === "merge-base") return { code: 0, stdout: "", stderr: "" };
         return { code: 0, stdout: "", stderr: "" };
       }
 
@@ -131,6 +145,12 @@ describe("dry-run real do rollout (somente leitura)", () => {
       }
       if (command === "curl") {
         const url = String(args[args.length - 1]);
+        if (options.requiredExternalFails && url.includes("required.example")) {
+          return { code: 7, stdout: "", stderr: "recusado" };
+        }
+        if (options.optionalExternalFails && url.includes("optional.example")) {
+          return { code: 7, stdout: "", stderr: "recusado" };
+        }
         if (options.healthFails && url.includes("3001")) return { code: 7, stdout: "", stderr: "recusado" };
         return { code: 0, stdout: "ok", stderr: "" };
       }
@@ -170,9 +190,17 @@ describe("dry-run real do rollout (somente leitura)", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  async function runDryRun(options: { dockerFails?: boolean; healthFails?: boolean } = {}) {
+  async function runDryRun(
+    options: {
+      dockerFails?: boolean;
+      healthFails?: boolean;
+      requiredExternalFails?: boolean;
+      optionalExternalFails?: boolean;
+    } = {},
+    configOverrides: Record<string, unknown> = {},
+  ) {
     const result = await runRollout({
-      config: makeConfig(),
+      config: makeConfig(configOverrides),
       run: makeRunner(options),
       log: () => undefined,
       dryRun: true,
@@ -333,4 +361,88 @@ describe("dry-run real do rollout (somente leitura)", () => {
     expect(rolloutLib.isReadOnlyCommand("sqlite3", ["db", "SELECT 1;"])).toBe(true);
     expect(rolloutLib.isReadOnlyCommand("sqlite3", ["db", "DROP TABLE DeployJob;"])).toBe(false);
   });
+
+  it("19) dry-run executa healthchecks externos obrigatórios da fase before sem vazar credenciais", async () => {
+    const configOverrides = {
+      healthChecks: [
+        {
+          id: "required-ext",
+          url: "https://required.example/health?token=segredo-nao-logar",
+          required: true,
+          timeoutMs: 1500,
+          phases: ["before"],
+        },
+        {
+          id: "during-only",
+          url: "https://during.example/health",
+          required: true,
+          timeoutMs: 1000,
+          phases: ["during"],
+        },
+        {
+          id: "optional-ext",
+          url: "https://optional.example/health",
+          required: false,
+          timeoutMs: 500,
+          phases: ["before"],
+        },
+      ],
+    };
+    const result = await runDryRun({}, configOverrides);
+
+    expect(result.ok).toBe(true);
+    expect(result.preflight.problems).toEqual([]);
+    expect(result.preflight.externalHealth).toHaveLength(2);
+    expect(result.preflight.externalHealth[0]).toMatchObject({ id: "required-ext", required: true, ok: true });
+    expect(
+      calls.some(
+        (call) =>
+          call.command === "curl" && String(call.args[call.args.length - 1]).includes("required.example"),
+      ),
+    ).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.command === "curl" && String(call.args[call.args.length - 1]).includes("during.example"),
+      ),
+    ).toBe(false);
+    expect(JSON.stringify(result.preflight)).not.toContain("segredo-nao-logar");
+  });
+
+  it("20) dry-run: healthcheck externo obrigatório falhando bloqueia; opcional não bloqueia", async () => {
+    const configOverrides = {
+      healthChecks: [
+        {
+          id: "required-ext",
+          url: "https://required.example/health",
+          required: true,
+          timeoutMs: 1000,
+          phases: ["before"],
+        },
+        {
+          id: "optional-ext",
+          url: "https://optional.example/health",
+          required: false,
+          timeoutMs: 500,
+          phases: ["before"],
+        },
+      ],
+    };
+
+    const optionalFail = await runDryRun({ optionalExternalFails: true }, configOverrides);
+    expect(optionalFail.ok).toBe(true);
+    expect(optionalFail.preflight.problems).toEqual([]);
+    expect(
+      optionalFail.preflight.checks.find((c: { name: string }) => c.name.includes("optional-ext"))?.detail,
+    ).toContain("opcional indisponível");
+
+    calls.length = 0;
+    const requiredFail = await runDryRun({ requiredExternalFails: true }, configOverrides);
+    expect(requiredFail.ok).toBe(false);
+    expect(requiredFail.preflight.problems.join(" ")).toContain('healthcheck externo "required-ext"');
+    expect(fs.existsSync(path.join(tmpDir, "self-update.lock"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "worker-drain"))).toBe(false);
+    expect(fs.existsSync(path.join(tmpDir, "rollouts"))).toBe(false);
+  });
+
 });
