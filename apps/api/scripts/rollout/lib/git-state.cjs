@@ -131,7 +131,17 @@ async function restoreTargetGitState({
     { timeoutMs },
   );
   steps.push({ step: "check-worktree", code: status.code });
-  if (status.code === 0) {
+  if (status.code !== 0) {
+    return {
+      ok: false,
+      dirty: null,
+      reason:
+        "não foi possível conferir alterações locais no working tree (fail-closed): " +
+        `${String(status.stderr || status.stdout || "git status falhou").trim()}`,
+      steps,
+    };
+  }
+  {
     const tracked = status.stdout
       .split("\n")
       .filter((line) => line.trim() && !line.trim().startsWith("??"))

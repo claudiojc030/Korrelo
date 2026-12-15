@@ -20,7 +20,7 @@ const path = require("node:path");
 
 const LIBS = path.resolve(__dirname, "..", "..", "..", "scripts", "rollout", "lib");
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { inspectGitState, formatDirtyTreeMessage } = require(path.join(LIBS, "git-state.cjs"));
+const { inspectGitState, formatDirtyTreeMessage, restoreTargetGitState } = require(path.join(LIBS, "git-state.cjs"));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { backupCoreDatabase } = require(path.join(LIBS, "core-backup.cjs"));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -141,6 +141,33 @@ describe("rollout - working tree (git-state)", () => {
     expect(message).toContain("Working tree contains local changes:");
     expect(message).toContain(" package-lock.json");
     expect(message).toContain("Update aborted. Review or stash/restore explicitly.");
+  });
+
+  it("restauração do Git falha fechada quando git status falha (sem checkout/reset)", async () => {
+    const calls: Array<Array<string>> = [];
+    const { run } = createRunner({
+      git: (args) => {
+        calls.push(args);
+        const gitArgs = args[0] === "-C" ? args.slice(2) : args;
+        if (gitArgs[0] === "rev-parse" && gitArgs[1] === "--is-inside-work-tree") {
+          return { code: 0, stdout: "true\n", stderr: "" };
+        }
+        if (gitArgs[0] === "status") return { code: 128, stdout: "", stderr: "fatal: index corrompido" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    const result = await restoreTargetGitState({
+      targetRepoRoot: "/repo",
+      previousBranch: "main",
+      previousCommit: "1".repeat(40),
+      run,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain("fail-closed");
+    expect(calls.some((args) => (args[0] === "-C" ? args[2] : args[0]) === "checkout")).toBe(false);
+    expect(calls.some((args) => (args[0] === "-C" ? args[2] : args[0]) === "reset")).toBe(false);
   });
 });
 
