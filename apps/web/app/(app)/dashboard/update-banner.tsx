@@ -6,12 +6,30 @@ import { apiFetch } from "../../../lib/api-client";
 import { useTranslation } from "../../../lib/i18n/locale-provider";
 import { useSelfUpdateModal } from "../../../lib/self-update-modal-store";
 
+interface ReleaseCompatibility {
+  compatible: boolean;
+  minFromVersion: string | null;
+  node: string;
+  reasons: string[];
+}
+
 interface UpdateStatus {
   checked: boolean;
   currentCommit: string | null;
   remoteCommit: string | null;
   commitsBehind: number;
   updateAvailable: boolean;
+  installedVersion?: string | null;
+  installedTag?: string | null;
+  availableVersion?: string | null;
+  availableTag?: string | null;
+  channel?: "stable" | "candidate";
+  summary?: string | null;
+  securityUpdate?: boolean;
+  requiresMigrations?: boolean;
+  specialInstructions?: string[];
+  rollbackLimitations?: string | null;
+  compatibility?: ReleaseCompatibility | null;
 }
 
 export function UpdateBanner({ status }: { status: UpdateStatus }) {
@@ -24,6 +42,23 @@ export function UpdateBanner({ status }: { status: UpdateStatus }) {
   // O comando manual também passa pelo executor seguro (lock, drain, backup,
   // resource-guard, validações e SHA exato). Nunca ensinar `git pull` direto.
   const updateCommand = `cd korrelo && bash scripts/rollout-korrelo.sh --apply --target-sha ${sha}`;
+  const installedLabel =
+    status.installedTag ?? status.installedVersion ?? t.dashboard.updateUnknownVersion;
+  const availableLabel =
+    status.availableTag ??
+    status.availableVersion ??
+    (sha ? sha.slice(0, 8) : t.dashboard.updateUnknownVersion);
+  const channelLabel =
+    status.channel === "candidate"
+      ? t.dashboard.updateChannelCandidate
+      : t.dashboard.updateChannelStable;
+  const compatibility = status.compatibility;
+  const compatibilityLabel = !compatibility
+    ? t.dashboard.updateCompatibilityUnknown
+    : compatibility.compatible
+      ? t.dashboard.updateCompatible
+      : t.dashboard.updateIncompatible;
+  const canUpdate = status.updateAvailable && compatibility?.compatible !== false;
 
   if (!status.updateAvailable) {
     return null;
@@ -54,8 +89,9 @@ export function UpdateBanner({ status }: { status: UpdateStatus }) {
       });
       if (!res.ok) {
         if (res.status === 409) {
-          // Candidato remoto mudou desde a apresentação: exige nova
-          // confirmação com o SHA atualizado, nunca troca silenciosa.
+          // Candidato remoto mudou ou foi bloqueado desde a apresentação:
+          // exige nova confirmação com o status atualizado, nunca troca
+          // silenciosa de canal/versão.
           window.location.reload();
           return;
         }
@@ -83,7 +119,10 @@ export function UpdateBanner({ status }: { status: UpdateStatus }) {
           <p className="text-[13.5px] font-medium text-foreground">
             {t.dashboard.updateAvailable}
             <span className="ml-1.5 font-normal text-muted-foreground">
-              ({status.commitsBehind} {status.commitsBehind === 1 ? t.dashboard.commitsBehindSingular : t.dashboard.commitsBehindPlural})
+              ({status.commitsBehind}{" "}
+              {status.commitsBehind === 1
+                ? t.dashboard.commitsBehindSingular
+                : t.dashboard.commitsBehindPlural})
             </span>
           </p>
         </div>
@@ -94,14 +133,77 @@ export function UpdateBanner({ status }: { status: UpdateStatus }) {
           >
             {expanded ? t.dashboard.hideCommand : t.dashboard.showCommand}
           </button>
-          <button
-            onClick={handleUpdateNow}
-            className="rounded-md bg-accent px-3 py-1.5 text-[12.5px] font-semibold text-accent-foreground hover:opacity-90"
-          >
-            {t.dashboard.updateNowButton}
-          </button>
+          {canUpdate && (
+            <button
+              onClick={handleUpdateNow}
+              className="rounded-md bg-accent px-3 py-1.5 text-[12.5px] font-semibold text-accent-foreground hover:opacity-90"
+            >
+              {t.dashboard.updateNowButton}
+            </button>
+          )}
         </div>
       </div>
+
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-muted-foreground">
+        <span>
+          {t.dashboard.updateInstalledVersionLabel}:{" "}
+          <span className="font-medium text-foreground">{installedLabel}</span>
+        </span>
+        <span>
+          {t.dashboard.updateAvailableVersionLabel}:{" "}
+          <span className="font-medium text-foreground">{availableLabel}</span>
+        </span>
+        <span>
+          {t.dashboard.updateChannelLabel}:{" "}
+          <span className="font-medium text-foreground">{channelLabel}</span>
+        </span>
+        <span>
+          {t.dashboard.updateCompatibilityLabel}:{" "}
+          <span className={compatibility?.compatible === false ? "font-medium text-destructive" : "font-medium text-foreground"}>
+            {compatibilityLabel}
+          </span>
+        </span>
+      </div>
+
+      {status.summary && (
+        <p className="mt-2 text-[12.5px] leading-relaxed text-foreground">{status.summary}</p>
+      )}
+
+      {compatibility && !compatibility.compatible && compatibility.reasons.length > 0 && (
+        <div className="mt-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-[12px] text-destructive">
+          <ul className="list-inside list-disc space-y-0.5">
+            {compatibility.reasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {status.securityUpdate && (
+        <p className="mt-2 text-[12.5px] font-medium text-amber-500">
+          {t.dashboard.updateSecurityWarning}
+        </p>
+      )}
+      {status.requiresMigrations && (
+        <p className="mt-1 text-[12px] text-muted-foreground">
+          {t.dashboard.updateMigrationsWarning}
+        </p>
+      )}
+      {status.specialInstructions && status.specialInstructions.length > 0 && (
+        <div className="mt-2 text-[12px] text-muted-foreground">
+          <p className="font-medium text-foreground">{t.dashboard.updateSpecialInstructionsLabel}:</p>
+          <ul className="mt-0.5 list-inside list-disc space-y-0.5">
+            {status.specialInstructions.map((instruction) => (
+              <li key={instruction}>{instruction}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {status.rollbackLimitations && (
+        <p className="mt-2 text-[12px] text-muted-foreground">
+          {t.dashboard.updateRollbackLimitationsLabel}: {status.rollbackLimitations}
+        </p>
+      )}
 
       {startError && <p className="mt-2 text-[12.5px] text-destructive">{startError}</p>}
 

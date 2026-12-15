@@ -96,6 +96,20 @@ export interface DashboardDict {
   updateReloadDashboard: string;
   updateFailedStageLabel: string;
   updateDurationLabel: string;
+  updateInstalledVersionLabel: string;
+  updateAvailableVersionLabel: string;
+  updateChannelLabel: string;
+  updateChannelStable: string;
+  updateChannelCandidate: string;
+  updateCompatibilityLabel: string;
+  updateCompatible: string;
+  updateIncompatible: string;
+  updateCompatibilityUnknown: string;
+  updateUnknownVersion: string;
+  updateSecurityWarning: string;
+  updateMigrationsWarning: string;
+  updateSpecialInstructionsLabel: string;
+  updateRollbackLimitationsLabel: string;
   /** Painel de armazenamento do servidor (read-only + limpeza allowlist). */
   /** Nomes amigáveis das etapas do rollout. */
   updateStages: Record<string, string>;
@@ -196,6 +210,20 @@ export const dashboardEn: DashboardDict = {
   updateReloadDashboard: "Reload dashboard",
   updateFailedStageLabel: "Failed at",
   updateDurationLabel: "Duration",
+  updateInstalledVersionLabel: "Installed version",
+  updateAvailableVersionLabel: "Available version",
+  updateChannelLabel: "Channel",
+  updateChannelStable: "Stable",
+  updateChannelCandidate: "Candidate (RC)",
+  updateCompatibilityLabel: "Compatibility",
+  updateCompatible: "Compatible",
+  updateIncompatible: "Incompatible",
+  updateCompatibilityUnknown: "Not verified",
+  updateUnknownVersion: "not identified",
+  updateSecurityWarning: "Security update: apply as soon as possible.",
+  updateMigrationsWarning: "This version includes database migrations. A Core backup is created before applying them.",
+  updateSpecialInstructionsLabel: "Special instructions",
+  updateRollbackLimitationsLabel: "Rollback limitations",
   updateStages: {
     preflight: "Checking the update",
     lock: "Blocking concurrent updates",
@@ -321,6 +349,20 @@ export const dashboardPt: DashboardDict = {
   updateReloadDashboard: "Recarregar painel",
   updateFailedStageLabel: "Falhou em",
   updateDurationLabel: "Duração",
+  updateInstalledVersionLabel: "Versão instalada",
+  updateAvailableVersionLabel: "Versão disponível",
+  updateChannelLabel: "Canal",
+  updateChannelStable: "Estável",
+  updateChannelCandidate: "Candidato (RC)",
+  updateCompatibilityLabel: "Compatibilidade",
+  updateCompatible: "Compatível",
+  updateIncompatible: "Incompatível",
+  updateCompatibilityUnknown: "Não verificada",
+  updateUnknownVersion: "não identificada",
+  updateSecurityWarning: "Atualização de segurança: aplique o quanto antes.",
+  updateMigrationsWarning: "Esta versão inclui migrations de banco. O backup do Core é criado antes de aplicá-las.",
+  updateSpecialInstructionsLabel: "Instruções especiais",
+  updateRollbackLimitationsLabel: "Limitações de rollback",
   updateStages: {
     preflight: "Verificando atualização",
     lock: "Bloqueando atualizações concorrentes",
