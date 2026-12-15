@@ -48,3 +48,24 @@ atribui versão oficial sem aprovação do proprietário.
   primeiro admin, `TRUST_PROXY` explícito, contenção do editor de arquivos,
   hardening de dependências de desenvolvimento, snapshot/rollback de
   dependências e proteção de containers de projetos.
+
+## [Não lançado] — Fase 6: homologação pré-release e correções
+
+### Corrigido
+
+- Rollback do Core agora falha fechado quando `git status` não confirma o
+  working tree (sem `checkout`/`reset` às cegas).
+- Rollback só confirma recuperação após validar API, web, integridade do
+  SQLite do Core (`PRAGMA integrity_check = ok`), healthchecks externos
+  obrigatórios da fase `after` e containers de projeto idênticos ao snapshot
+  anterior; divergência ou falha mantém o drain.
+- Restauração de dependências/artefatos com lockfile alterado preserva Git,
+  `node_modules`, módulos nativos, Prisma Client, builds do Core e Next
+  standalone sem rebuild pesado.
+- Pool SQLite do Core normalizado para uma conexão por processo
+  (`connection_limit=1`), eliminando o P1008 em concorrência; coberto por
+  regressões Linux.
+- Atualização pelo painel mantém o drain com owner `self-update` para adoção
+  pelo rollout; atualização manual por SHA exato também busca as tags locais.
+- Orçamento de memória trata o limite administrativo igual ao observado como
+  preservação, não como redução.

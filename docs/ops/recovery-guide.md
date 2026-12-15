@@ -11,6 +11,11 @@
 - `recovery_deferred` / `recovery_required` mantêm o drain/lock quando o
   rollback não pôde ser confirmado com segurança. Não force remoção manual de
   lock/drain com processo vivo.
+- Um rollback só é confirmado depois de: Git/branch/commit anteriores,
+  dependências/artefatos restaurados, PM2 reiniciado, API e web saudáveis,
+  `PRAGMA integrity_check` do SQLite do Core igual a `ok`, healthchecks
+  externos obrigatórios da fase `after` respondendo e containers dos projetos
+  idênticos ao snapshot anterior. Qualquer falha mantém o drain.
 
 ## Onde ver o estado
 
@@ -33,8 +38,11 @@ commit anterior:
 1. Leia o motivo no job/log e o estágio que falhou.
 2. Confirme `/health`, login do admin e listagem de projetos.
 3. Confirme que os containers de projetos têm os mesmos IDs/imagens/estado
-   (o rollout compara snapshots antes/depois).
-4. Corrija a causa antes de tentar de novo; não descarte alterações locais do
+   (o rollout compara snapshots antes do update e depois do rollback; divergência
+   ou leitura impossível vira `RECOVERY_REQUIRED` e mantém o drain).
+4. Confirme o backup consistente do Core e a integridade do SQLite
+   (`PRAGMA integrity_check = ok`); a restauração do banco continua manual.
+5. Corrija a causa antes de tentar de novo; não descarte alterações locais do
    working tree.
 
 ## Atualização interrompida (`interrupted`)
