@@ -5,7 +5,11 @@ quando publicadas como tags Git assinadas pelo mantenedor autorizado
 (`vX.Y.Z` para stable e `vX.Y.Z-rc.N` para candidate). Este arquivo não
 atribui versão oficial sem aprovação do proprietário.
 
-## [Não lançado] — Fase 5: distribuição e versionamento seguro
+## [0.1.0] — 2026-12-15
+
+Primeira release oficial homologada. Consolida a versão em produção baseada na
+baseline de segurança, no rollout nativo, no isolamento de build e no staging
+isolado/Smart Deploy V3. `BuildArtifact` não faz parte desta release.
 
 ### Adicionado
 
@@ -32,6 +36,21 @@ atribui versão oficial sem aprovação do proprietário.
   mantenedor, migração legada e política de segurança.
 - Testes com repositórios Git locais descartáveis cobrindo tags assinadas,
   canais, downgrade, mutação, compatibilidade, metadados e ponte legada.
+- Perfis de build Economy (padrão: 1024 MB / 60% CPU) e Extended
+  supervisionado (1280 MB / 60% CPU), com autorização explícita e watchdog
+  de memória/CPU/PSI/swap.
+- Isolamento de builds com builder BuildKit dedicado, telemetria de cgroup,
+  admissão bloqueável, coleta de cache e janela exclusiva de Build Only sem
+  TTL, com reserva/autorização por job e release fail-closed.
+- Staging isolado opcional com planejador, leases de porta, execução atômica,
+  recuperação de execuções, CLI administrativa auditada e verificação de
+  imagem promovida.
+- Smart Deploy V3 com build separado do staging, fingerprint dos inputs de
+  build, labels de identidade de imagem, reuso validado da imagem do commit e
+  preview de deploy.
+- Coleta de pico de memória de container via cgroup, histórico de recursos,
+  perfis medidos e estimativa adaptativa simulada.
+- Fila de deploy com estados visíveis e cancelamento de jobs aguardando.
 
 ### Alterado
 
@@ -41,20 +60,29 @@ atribui versão oficial sem aprovação do proprietário.
   autorizados antes do rollout nativo.
 - Documentação de Node alinhada à política do repositório: 22.23.4+,
   24.22.1+ ou 26.12.1+; referências antigas a Node 20 removidas.
+- Rollout nativo por SHA exato com requisição de objeto específico,
+  fast-forward obrigatório e revalidação do HEAD antes e depois das etapas
+  críticas.
 
-### Segurança das fases anteriores (1–4)
+### Segurança
 
-- Sessões/JWT revogáveis, revalidação de WebSocket/PTY, registro atômico do
-  primeiro admin, `TRUST_PROXY` explícito, contenção do editor de arquivos,
-  hardening de dependências de desenvolvimento, snapshot/rollback de
-  dependências e proteção de containers de projetos.
-
-## [Não lançado] — Fase 6: homologação pré-release e correções
+- Sessões/JWT revogáveis, rotação de refresh token com identidade estável e
+  migration de sessões.
+- Revalidação de sessão WebSocket/PTY e encerramento seguro de processos de
+  terminal.
+- Registro atomicamente exclusivo do primeiro administrador.
+- `TRUST_PROXY` explícito com validação de IPs/CIDRs confiáveis.
+- Contenção do editor de arquivos com `realpath`, `lstat` e abertura sem
+  seguir symlink.
+- Hardening/atualização de dependências de desenvolvimento e runtime,
+  incluindo Next.js, Sharp, PostCSS, NestJS, Socket.IO/Engine.IO/ws,
+  simple-git, Monaco Editor e DOMPurify.
+- Snapshot/rollback de dependências e proteção de containers de projetos.
 
 ### Corrigido
 
-- Rollback do Core agora falha fechado quando `git status` não confirma o
-  working tree (sem `checkout`/`reset` às cegas).
+- Rollback do Core falha fechado quando `git status` não confirma o working
+  tree (sem `checkout`/`reset` às cegas).
 - Rollback só confirma recuperação após validar API, web, integridade do
   SQLite do Core (`PRAGMA integrity_check = ok`), healthchecks externos
   obrigatórios da fase `after` e containers de projeto idênticos ao snapshot
@@ -79,3 +107,7 @@ atribui versão oficial sem aprovação do proprietário.
 - Drain mantido em `RECOVERY_REQUIRED`/`recovery_required` é marcado como
   persistente (`persistent`/`recoveryRequired`): sobrevive a PID morto, TTL e
   restart da API e só é removido por liberação explícita do operador.
+- Correções de homologação do rollout: healthchecks externos no dry-run,
+  amostragem real de swap/PSI, identificação de containers protegidos por
+  nome exato, snapshot sem duplicatas, validações pós-rollback e restauração
+  sem rebuild.

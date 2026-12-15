@@ -1,0 +1,22 @@
+{
+  "version": "0.1.0",
+  "channel": "stable",
+  "description": "Primeira release oficial homologada do Korrelo, consolidando a baseline de segurança, rollout nativo, releases assinadas, isolamento de build e staging/Smart Deploy V3.",
+  "changes": [
+    "Baseline de segurança com sessões JWT revogáveis, hardening de terminal/WebSocket, proxy confiável, contenção de arquivos e atualização de dependências.",
+    "Rollout nativo seguro por SHA exato com backup SQLite, migrations, healthchecks, barreira de worker e rollback fail-closed.",
+    "Build isolado com perfis Economy/Extended, watchdog de recursos, janela exclusiva de Build Only e observabilidade de cgroup.",
+    "Staging isolado e Smart Deploy V3 com build sequencial, fingerprint de imagem, reuso validado e administração auditável.",
+    "Distribuição por tags Git assinadas e SemVer com canais stable/candidate e metadados de release."
+  ],
+  "minCompatibility": "0.0.0",
+  "runtime": {
+    "node": ">=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27"
+  },
+  "requiresMigrations": true,
+  "securityUpdate": false,
+  "specialInstructions": [
+    "Instalações anteriores à baseline atual podem ter migrations Prisma pendentes; use o rollout nativo para backup, migration e healthchecks."
+  ],
+  "rollbackLimitations": null
+}
