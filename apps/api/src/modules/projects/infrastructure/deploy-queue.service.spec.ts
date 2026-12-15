@@ -1601,6 +1601,34 @@ describe("DeployQueueService (fila global)", () => {
     }
   });
 
+  it("drain persistente (recuperacao nao confirmada) NAO e removido por PID morto/TTL", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const deploy = new FakeDeployProject();
+    const queue = buildQueue(repo, new FakePreflight(), deploy);
+    const drainFile = path.join(lockDir, "worker-drain");
+    fs.writeFileSync(
+      drainFile,
+      JSON.stringify({
+        at: new Date().toISOString(),
+        expiresAt: Date.now() - 1000,
+        owner: "rollout",
+        pid: 999_999_999,
+        persistent: true,
+        recoveryRequired: true,
+      }),
+    );
+    const previousDrainFile = process.env.KORRELO_DRAIN_FILE;
+    process.env.KORRELO_DRAIN_FILE = drainFile;
+    try {
+      expect(queue.isDraining()).toBe(true);
+      expect(fs.existsSync(drainFile)).toBe(true);
+    } finally {
+      if (previousDrainFile === undefined) delete process.env.KORRELO_DRAIN_FILE;
+      else process.env.KORRELO_DRAIN_FILE = previousDrainFile;
+      fs.rmSync(drainFile, { force: true });
+    }
+  });
+
   it("janela exclusiva: bloqueia fila, autoriza um único Build Only e exige Economy para release", async () => {
     process.env.KORRELO_BUILD_PROFILE = "extended";
     process.env.KORRELO_BUILD_EXTENDED_AUTHORIZED = "1";

@@ -66,6 +66,9 @@ export class SelfUpdateRecoveryService implements OnModuleInit {
 
     const drainRemoved = this.removeIfStale(drainPath, "worker-drain", (content) => {
       if (!content) return false;
+      // Drain marcado persistentemente por recuperação NÃO confirmada só sai
+      // por liberação explícita do operador; startup nunca o descarta.
+      if (content.persistent === true || content.recoveryRequired === true) return false;
       if (typeof content.expiresAt === "number" && Date.now() > content.expiresAt) return true;
       if (typeof content.pid === "number" && content.pid > 0) return !isProcessAlive(content.pid);
       return false;

@@ -28,6 +28,7 @@ const { acquireLock, releaseLock, defaultLockPath } = require("./self-update-loc
 const {
   acquireWorkerBarrier,
   acquireRolloutDrain,
+  markDrainRecoveryRequired,
   releaseRolloutDrain,
 } = require("./worker-barrier.cjs");
 const { countActiveDeploysReadOnly, resolveWorkerPaths } = require("./core-runtime.cjs");
@@ -1785,6 +1786,10 @@ async function executeRollout({
       adopted: drainAdoptedSelfUpdate,
     });
     if (!drainRemoved) {
+      markDrainRecoveryRequired({
+        drainPath: config.drainFilePath,
+        reason: "drain não pôde ser removido após update concluído",
+      });
       record("worker-release", "failed", "drain não pôde ser removido; fila mantida bloqueada");
       state.status = "recovery_required";
       state.recoveryRequired = true;
@@ -1923,9 +1928,20 @@ async function executeRollout({
           drainWritten = false;
           record("worker-release", "ok", "drain removido após falha segura");
         } else {
+          markDrainRecoveryRequired({
+            drainPath: config.drainFilePath,
+            reason: "drain não pôde ser removido após rollback confirmado",
+          });
           record("worker-release", "failed", "drain mantido após falha na remoção");
         }
       } else {
+        // Recuperação NÃO confirmada: o drain precisa sobreviver a restarts do
+        // Core (inclusive quando o processo do rollout já morreu) até o
+        // operador liberar explicitamente, em vez de ser tratado como órfão.
+        markDrainRecoveryRequired({
+          drainPath: config.drainFilePath,
+          reason: rollback?.reason ?? "rollback não confirmado",
+        });
         record("worker-release", "failed", "rollback não confirmado; drain mantido");
       }
     }

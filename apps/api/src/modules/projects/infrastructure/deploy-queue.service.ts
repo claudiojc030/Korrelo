@@ -301,7 +301,12 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
         expiresAt?: number;
         pid?: number;
         pidFile?: string | null;
+        persistent?: boolean;
+        recoveryRequired?: boolean;
       };
+      // Drain persistente (recuperação não confirmada) só é liberado por ação
+      // explícita do operador (releaseDrain); nunca por TTL/PID morto.
+      if (content.persistent === true || content.recoveryRequired === true) return true;
       const ownerPid = content.pidFile ? readPidFromFile(content.pidFile) : content.pid;
       // Dono VIVO mantém o drain, mesmo com TTL vencido. Idade não é prova
       // de que a operação terminou. Só dono comprovadamente morto ou ausente

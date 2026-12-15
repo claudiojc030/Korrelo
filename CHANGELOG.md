@@ -76,3 +76,6 @@ atribui versão oficial sem aprovação do proprietário.
 - Builds do rollout/rollback limpam caches incrementais `*.tsbuildinfo` antes
   de compilar; sem isso, um cache do candidato reprovado podia fazer o build
   seguinte reutilizar `dist` antigo e pular a emissão do código novo.
+- Drain mantido em `RECOVERY_REQUIRED`/`recovery_required` é marcado como
+  persistente (`persistent`/`recoveryRequired`): sobrevive a PID morto, TTL e
+  restart da API e só é removido por liberação explícita do operador.

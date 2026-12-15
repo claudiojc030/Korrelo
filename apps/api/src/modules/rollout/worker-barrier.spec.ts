@@ -110,6 +110,32 @@ describe("worker barrier do rollout nativo", () => {
     }
   });
 
+  it("marca drain do rollout como persistente na recuperacao nao confirmada", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "korrelo-drain-persist-"));
+    try {
+      const drain = path.join(dir, "worker-drain");
+      barrierLib.writeDrainAtomic(drain, {
+        at: new Date().toISOString(),
+        reason: "rollout",
+        owner: "rollout",
+        pid: process.pid,
+      });
+      expect(barrierLib.markDrainRecoveryRequired({ drainPath: drain, reason: "teste" })).toBe(true);
+      expect(JSON.parse(fs.readFileSync(drain, "utf-8"))).toMatchObject({
+        owner: "rollout",
+        persistent: true,
+        recoveryRequired: true,
+        recoveryReason: "teste",
+      });
+      const foreign = path.join(dir, "foreign");
+      barrierLib.writeDrainAtomic(foreign, { at: "x", reason: "y", owner: "self-update" });
+      expect(barrierLib.markDrainRecoveryRequired({ drainPath: foreign })).toBe(false);
+      expect(JSON.parse(fs.readFileSync(foreign, "utf-8")).persistent).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("drain atômico grava JSON e não sobrescreve drain preexistente", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "korrelo-drain-"));
     try {

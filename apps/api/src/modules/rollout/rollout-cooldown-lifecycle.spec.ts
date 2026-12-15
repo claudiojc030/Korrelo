@@ -241,6 +241,49 @@ describe("rollout - o processo vive durante o cooldown de recursos", () => {
     }
   });
 
+  it("4b) drain persistente de recuperacao nao confirmada NAO e removido no startup", () => {
+    const stateDir = path.join(tmpDir, "state-persistent");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const lockPath = path.join(stateDir, "self-update.lock");
+    const drainPath = path.join(stateDir, "worker-drain");
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, acquiredAt: Date.now() }));
+    fs.writeFileSync(
+      drainPath,
+      JSON.stringify({
+        at: new Date().toISOString(),
+        reason: "rollout",
+        expiresAt: 1,
+        owner: "rollout",
+        pid: 999_999_999,
+        persistent: true,
+        recoveryRequired: true,
+      }),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { SelfUpdateRecoveryService } = require(
+      path.resolve(__dirname, "..", "monitoring", "infrastructure", "self-update-recovery.service"),
+    );
+    process.env.KORRELO_STATE_DIR = stateDir;
+    process.env.KORRELO_DRAIN_FILE = drainPath;
+    try {
+      const service = new SelfUpdateRecoveryService(
+        { recoverInterruptedJobs: async () => [] } as never,
+        { findLatest: async () => null } as never,
+      );
+      const result = service.cleanupStaleArtifacts();
+      expect(result.lockRemoved).toBe(true);
+      expect(result.drainRemoved).toBe(false);
+      expect(fs.existsSync(drainPath)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(drainPath, "utf-8"))).toMatchObject({
+        persistent: true,
+        recoveryRequired: true,
+      });
+    } finally {
+      delete process.env.KORRELO_STATE_DIR;
+      delete process.env.KORRELO_DRAIN_FILE;
+    }
+  });
+
   it("5) o sleep do resource guard NÃO usa unref (o timer precisa segurar o processo)", () => {
     const source = fs.readFileSync(GUARD_PATH, "utf-8");
     const start = source.indexOf("function defaultSleep");

@@ -364,6 +364,10 @@ describe("rollout - recuperação após mudança de lockfile", () => {
     expect(result.state.recoveryRequired).toBe(true);
     expect(result.state.manualRecovery).toEqual(expect.arrayContaining([expect.stringContaining("npm ci --include=dev")]));
     expect(fs.existsSync(makeConfig().drainFilePath)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(makeConfig().drainFilePath, "utf-8"))).toMatchObject({
+      persistent: true,
+      recoveryRequired: true,
+    });
     expect(fs.existsSync(result.state.backupPath)).toBe(true);
     const npmCiCalls = fixture.calls
       .map((c) => unwrap(c))

@@ -310,6 +310,28 @@ function acquireRolloutDrain({ drainPath, at = new Date().toISOString() } = {}) 
   };
 }
 
+/** Marca o drain do rollout como persistente após recuperação NÃO confirmada. */
+function markDrainRecoveryRequired({ drainPath, reason = "" } = {}) {
+  const current = readDrain(drainPath);
+  if (!current || current.owner !== "rollout") return false;
+  try {
+    writeDrainAtomic(
+      drainPath,
+      {
+        ...current,
+        persistent: true,
+        recoveryRequired: true,
+        recoveryReason: String(reason ?? "").slice(0, 300),
+        markedAt: new Date().toISOString(),
+      },
+      { overwrite: true },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Remove somente drain do próprio rollout ou o do self-update adotado. */
 function releaseRolloutDrain({ drainPath, adopted = false } = {}) {
   const current = inspectDrain(drainPath);
@@ -338,5 +360,6 @@ module.exports = {
   readDrain,
   inspectDrain,
   acquireRolloutDrain,
+  markDrainRecoveryRequired,
   releaseRolloutDrain,
 };
