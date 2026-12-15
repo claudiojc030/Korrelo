@@ -38,10 +38,6 @@ const B_APP = "project-b";
 const B_POSTGRES = "project-b-postgres-1";
 const B_REDIS = "project-b-redis-1";
 const PROTECTED = [A_APP, A_MONGO, B_APP, B_POSTGRES, B_REDIS];
-const COMPOSE: Record<string, string[]> = {
-  [A_APP]: [A_APP, A_MONGO],
-  [B_APP]: [B_APP, B_POSTGRES, B_REDIS],
-};
 
 function baseContainers(): TestContainer[] {
   return [
@@ -135,7 +131,12 @@ function makeRunner(
         const filterArg = args.find((arg) => String(arg).startsWith("label=com.docker.compose.project="));
         if (!filterArg) return { code: 0, stdout: `${containers.map((c) => c.name).join("\n")}\n`, stderr: "" };
         const project = String(filterArg).split("=").pop() ?? "";
-        const names = COMPOSE[project] ?? [];
+        const names =
+          project === A_APP || project === B_APP
+            ? containers
+                .filter((c) => c.name === project || c.name.startsWith(`${project}-`))
+                .map((c) => c.name)
+            : [];
         return { code: 0, stdout: `${names.join("\n")}${names.length ? "\n" : ""}`, stderr: "" };
       }
       if (args[0] === "inspect") {
@@ -215,9 +216,14 @@ describe("hotfix protectedContainers - correspondência exata por container", ()
     for (const name of PROTECTED) {
       expect(result.preflight.projects[name].containers[name]).toBeTruthy();
     }
-    expect(result.preflight.projects[A_APP].containers[A_MONGO]).toBeTruthy();
-    expect(result.preflight.projects[B_APP].containers[B_POSTGRES]).toBeTruthy();
-    expect(result.preflight.projects[B_APP].containers[B_REDIS]).toBeTruthy();
+    const capturedNames = Object.values(
+      result.preflight.projects as Record<string, { containers?: Record<string, unknown> }>,
+    ).flatMap((project) => Object.keys(project.containers ?? {}));
+    expect(capturedNames).toHaveLength(5);
+    expect(capturedNames.sort()).toEqual([...PROTECTED].sort());
+    expect(
+      result.preflight.checks.find((c: { name: string }) => c.name === "projetos: containers protegidos inspecionados")?.detail,
+    ).toContain("5 container(s) de 5 protegido(s)");
     // Dry-run não altera containers e só usa leitura no Docker.
     for (const call of calls.filter((c) => c.command === "docker")) {
       expect(["ps", "inspect"]).toContain(call.args[0]);

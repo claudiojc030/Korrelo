@@ -184,6 +184,10 @@ async function inspectContainer({ name, run, expectedName = null }) {
  */
 async function captureProjectSnapshot({ projects, run, now = new Date() }) {
   const captured = { at: now.toISOString(), projects: {}, errors: [] };
+  const requestedNames = new Set(
+    projects.map((project) => String(project?.name ?? "").trim()).filter(Boolean),
+  );
+  const seenContainers = new Set();
 
   for (const project of projects) {
     const projectName = String(project?.name ?? "").trim();
@@ -193,19 +197,29 @@ async function captureProjectSnapshot({ projects, run, now = new Date() }) {
       captured.errors.push({ project: projectName, container: null, message: listed.reason });
     }
     for (const name of listed.names) {
+      // No contrato novo, outro container protegido do mesmo projeto Compose
+      // será inspecionado e agrupado no próprio nome (chave) dele; evita
+      // duplicar a mesma evidência em dois projetos do snapshot.
+      if (requestedNames.has(name) && name !== projectName) continue;
       const inspected = await inspectContainerDetailed({ name, run, expectedName: name });
       if (inspected.ok) {
-        containers[inspected.container.name] = inspected.container;
+        if (!seenContainers.has(inspected.container.name)) {
+          seenContainers.add(inspected.container.name);
+          containers[inspected.container.name] = inspected.container;
+        }
       } else {
         captured.errors.push({ project: projectName, container: name, message: inspected.reason });
       }
     }
     // O contrato de protectedContainers é nome exato do container, não do
     // projeto Compose. Inspeciona diretamente quando o nome não veio do label.
-    if (projectName && !containers[projectName]) {
+    if (projectName && !containers[projectName] && !seenContainers.has(projectName)) {
       const exact = await inspectContainerDetailed({ name: projectName, run, expectedName: projectName });
       if (exact.ok) {
-        containers[exact.container.name] = exact.container;
+        if (!seenContainers.has(exact.container.name)) {
+          seenContainers.add(exact.container.name);
+          containers[exact.container.name] = exact.container;
+        }
       } else if (exact.kind !== "not_found") {
         captured.errors.push({ project: projectName, container: projectName, message: exact.reason });
       }
