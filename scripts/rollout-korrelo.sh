@@ -68,7 +68,7 @@ fail() {
 }
 
 # --- pré-requisitos -------------------------------------------------------
-command -v node >/dev/null 2>&1 || fail "node não encontrado (Node 20+ é obrigatório)"
+command -v node >/dev/null 2>&1 || fail "node não encontrado (Node 22.23.4+, 24.22.1+ ou 26.12.1+ é obrigatório)"
 [ -f "$CLI" ] || fail "CLI de rollout não encontrado: $CLI"
 
 # O repositório do EXECUTOR tem que ser um repositório Git válido. A checagem

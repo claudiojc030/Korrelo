@@ -1,0 +1,16 @@
+{
+  "version": "X.Y.Z",
+  "channel": "stable",
+  "description": "Resumo objetivo da release (substitua X.Y.Z e este texto).",
+  "changes": [
+    "Descreva aqui as mudanças relevantes para o operador."
+  ],
+  "minCompatibility": "0.0.0",
+  "runtime": {
+    "node": ">=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27"
+  },
+  "requiresMigrations": false,
+  "securityUpdate": false,
+  "specialInstructions": [],
+  "rollbackLimitations": null
+}

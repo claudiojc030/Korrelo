@@ -26,7 +26,7 @@ cd "$REPO_DIR"
 CLI="${REPO_DIR}/apps/api/scripts/rollout/rollout.cjs"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "__KORRELO_UPDATE_DONE__|failed|node não encontrado (Node 20+ é obrigatório)"
+  echo "__KORRELO_UPDATE_DONE__|failed|node não encontrado (Node 22.23.4+, 24.22.1+ ou 26.12.1+ é obrigatório)"
   exit 1
 fi
 

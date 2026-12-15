@@ -56,7 +56,7 @@ bash scripts/setup-vps.sh
 
 Any of the three paths above ends up running `setup-vps.sh`, which does
 everything on its own: updates the system,
-creates swap (if RAM is low), installs Node 20, Docker, PM2, nginx, certbot,
+creates swap (if RAM is low), installs Node.js 22 (patched line >= 22.23.4; 24.22.1+ and 26.12.1+ are also accepted), Docker, PM2, nginx, certbot,
 configures the firewall (ufw), hardens SSH (fail2ban + disables password
 login, **only** if it detects a key already registered), disables
 unnecessary OS services, builds the Core, runs the migrations, brings
@@ -203,19 +203,30 @@ what's missing.
 dashboard with an **"Update now"** button that runs the whole thing by
 itself (with a progress bar and live log) and restarts the panel at the end.
 
-**Manual way** (via SSH, e.g. to run once before the button exists on your install):
+The button uses the same safe rollout executor (`apps/api/scripts/rollout/`):
+it refuses during project deploys or dirty trees, backs up the Core database
+before migrations, snapshots project containers read-only before/after, and
+restarts only the Core PM2 apps.
+
+**Versions and channels**: updates resolve signed Git tags + SemVer, never
+`origin/main`. The default channel is **stable** (`vX.Y.Z`, RCs ignored);
+**candidate** (`vX.Y.Z-rc.N`) requires an explicit local opt-in in
+`~/.korrelo/install-config.json` (`update.channel`) plus trusted fingerprints
+in `update.trustedTagSigners`. Any unproven tag, invalid metadata,
+incompatibility, downgrade, or non-fast-forward update fails closed.
+
+**Manual way** (via SSH): use the same safe executor with the exact authorized
+full SHA — do not run loose `git pull`/build/migration commands:
 
 ```bash
 cd korrelo
-git pull
-npm install
-npm run build --workspace=packages/shared-types
-npm run build --workspace=apps/api
-npm run build --workspace=apps/web
-cp -r apps/web/.next/static apps/web/.next/standalone/apps/web/.next/static
-(cd apps/api && npx prisma migrate deploy)
-pm2 restart ecosystem.config.js
+bash scripts/rollout-korrelo.sh --apply --target-sha <FULL_40_HEX_SHA>
 ```
+
+See `docs/ops/update-guide.md`, `docs/ops/recovery-guide.md`,
+`docs/ops/release-channels.md`, and `docs/ops/legacy-migration.md`. External
+distribution requires the owner's licensing decision; the PolyForm Internal
+Use `LICENSE` is not changed or relaxed by these docs.
 
 ## Security
 

@@ -254,7 +254,7 @@ O perfil controla: concorrência do worker, orçamento de staging, frequência d
 | `/etc/npmrc`, `~/.npmrc` | — | OPTIONAL | **não são tocados** ✓ (o `--include=dev` é local ao comando) |
 | `sudo`/`root` | — | OPTIONAL | o rollout roda como o usuário do PM2 ✓ |
 
-**Conclusão de portabilidade:** o Core roda em qualquer VPS Linux x86-64 com Node 20+, Docker, PM2, git, npm e `sqlite3` CLI. As métricas de recurso degradam com elegância (indisponível → não bloqueia). **A dependência dura é `sqlite3` CLI** (backup do Core) e **bash** (wrappers) — ambas documentáveis no setup.
+**Conclusão de portabilidade:** o Core roda em qualquer VPS Linux x86-64 com Node 22.23.4+ (ou 24.22.1+/26.12.1+), Docker, PM2, git, npm e `sqlite3` CLI. As métricas de recurso degradam com elegância (indisponível → não bloqueia). **A dependência dura é `sqlite3` CLI** (backup do Core) e **bash** (wrappers) — ambas documentáveis no setup.
 
 ---
 

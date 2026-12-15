@@ -56,7 +56,7 @@ bash scripts/setup-vps.sh
 
 Qualquer um dos três caminhos acima termina rodando o `setup-vps.sh`, que faz
 tudo sozinho: atualiza o sistema, cria swap (se a
-RAM for pequena), instala Node 20, Docker, PM2, nginx, certbot, configura
+RAM for pequena), instala Node.js 22 (linha corrigida >= 22.23.4; também são aceitas 24.22.1+ e 26.12.1+), Docker, PM2, nginx, certbot, configura
 firewall (ufw), hardening de SSH (fail2ban + desativa login por senha, **só**
 se detectar uma chave já cadastrada), desativa serviços de SO desnecessários,
 builda o Core, roda as migrations, sobe tudo via PM2 e agenda backup diário.
@@ -365,6 +365,17 @@ e reinicia só o PM2 do Core.
 > andamento. O estado do update fica persistido em
 > `~/.korrelo/self-update/` e pode ser consultado depois
 > (`GET /monitoring/self-update/current`).
+
+**Versões e canais**: as atualizações vêm de **tags Git assinadas + SemVer**,
+não de `origin/main`. O canal padrão é **stable** (`vX.Y.Z`, ignora RCs); o
+canal **candidate** (`vX.Y.Z-rc.N`) só é ativado por opt-in local explícito
+em `~/.korrelo/install-config.json` (`update.channel`), com fingerprints
+confiáveis em `update.trustedTagSigners`. Sem tag assinada por chave confiável,
+metadados válidos, compatibilidade e fast-forward, a atualização falha fechada.
+Veja `docs/ops/update-guide.md`, `docs/ops/release-channels.md` e
+`docs/ops/legacy-migration.md`. Distribuição externa exige decisão de
+licenciamento do proprietário (o `LICENSE` PolyForm Internal Use não é
+substituído nem flexibilizado por esta documentação).
 
 **Jeito manual** (via SSH): use o mesmo executor seguro, com o SHA completo
 autorizado — não rode `git pull`/build/migration soltos.
