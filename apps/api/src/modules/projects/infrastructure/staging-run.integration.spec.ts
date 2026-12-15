@@ -1,8 +1,10 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { PrismaClient } from "@prisma/client";
+import { PrismaService, normalizeSqliteDatabaseUrl } from "../../../infrastructure/prisma/prisma.service";
 import { PrismaStagingRunRepository } from "./prisma-staging-run.repository";
 import { PrismaStagingPortLeaseRepository } from "./prisma-staging-port-lease.repository";
 import { StagingCapacityService } from "../application/staging-capacity.service";
@@ -12,6 +14,8 @@ import { verifyStagingRunOwnership } from "../domain/staging-run";
 import type { StagingHostMetricsReader } from "../domain/staging-context";
 import type { StagingDockerInventoryReader, StagingDockerInventorySnapshot } from "../domain/staging-docker-inventory";
 import type { StagingCapacityPolicy } from "../domain/staging-capacity";
+
+jest.setTimeout(60_000);
 
 const PRISMA_DIR = path.join(__dirname, "../../../../prisma");
 const dbFileName = `.p1b3-run-${crypto.randomUUID()}.db`;
@@ -53,7 +57,7 @@ const policy: StagingCapacityPolicy = {
 const app = { memoryMb: 512, cpu: 0.5, diskMb: 1024 };
 
 describe("P1B3 atomic StagingRun", () => {
-  let prisma: PrismaClient;
+  let prisma: PrismaService;
   let runs: PrismaStagingRunRepository;
   let leases: PrismaStagingPortLeaseRepository;
   let host: FakeHost;
@@ -68,7 +72,7 @@ describe("P1B3 atomic StagingRun", () => {
       env: { ...process.env, DATABASE_URL: databaseUrl },
       stdio: "pipe",
     });
-    prisma = new PrismaClient();
+    prisma = new PrismaService();
     await prisma.$connect();
     leases = new PrismaStagingPortLeaseRepository(prisma as never);
     host = new FakeHost();
@@ -146,6 +150,201 @@ describe("P1B3 atomic StagingRun", () => {
 
     expect([a.ok, b.ok].filter(Boolean)).toHaveLength(1);
     await expect(prisma.stagingPortLease.count({ where: { projectId } })).resolves.toBe(1);
+  });
+
+  it("múltiplas reservas concorrentes respeitam a capacidade e não deixam órfãos", async () => {
+    host.snapshot = { availableCpu: 8, availableMemoryMb: 1100, freeDiskMb: 20_000 };
+
+    const results = await Promise.all(
+      ["m1", "m2", "m3", "m4", "m5"].map((runId, index) =>
+        runs.reserve(input(`run-${runId}`, { portCandidates: [4500 + index] })),
+      ),
+    );
+
+    const ok = results.filter((result) => result.ok);
+    const failed = results.filter((result) => !result.ok);
+    expect(ok).toHaveLength(2);
+    expect(failed).toHaveLength(3);
+    for (const result of failed) {
+      expect(result.issues.map((issue) => issue.code)).toContain("STAGING_CAPACITY_MEMORY");
+    }
+    await expect(prisma.stagingRun.count({ where: { projectId } })).resolves.toBe(2);
+    await expect(prisma.stagingPortLease.count({ where: { projectId } })).resolves.toBe(2);
+  });
+
+  it("capacidade suficiente atende todas as reservas concorrentes", async () => {
+    host.snapshot = { availableCpu: 8, availableMemoryMb: 4096, freeDiskMb: 20_000 };
+
+    const results = await Promise.all(
+      ["s1", "s2", "s3", "s4"].map((runId, index) =>
+        runs.reserve(input(`run-${runId}`, { portCandidates: [4520 + index] })),
+      ),
+    );
+
+    expect(results.every((result) => result.ok)).toBe(true);
+    await expect(prisma.stagingRun.count({ where: { projectId } })).resolves.toBe(4);
+    await expect(prisma.stagingPortLease.count({ where: { projectId } })).resolves.toBe(4);
+  });
+
+  it("banco temporariamente bloqueado: espera o lock e conclui a reserva sem efeitos parciais", async () => {
+    const lockScript = [
+      "const { DatabaseSync } = require('node:sqlite');",
+      `const db = new DatabaseSync(${JSON.stringify(dbPath)});`,
+      "db.exec('BEGIN IMMEDIATE');",
+      "console.log('LOCKED');",
+      "setTimeout(() => { db.exec('COMMIT'); db.close(); process.exit(0); }, 250);",
+    ].join(" ");
+    const locker = spawn(process.execPath, ["-e", lockScript], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const lockerExited = new Promise<void>((resolve) => locker.once("exit", () => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("locker não confirmou lock")), 10_000);
+      locker.stdout.on("data", (chunk: Buffer) => {
+        if (chunk.toString("utf-8").includes("LOCKED")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      locker.once("error", reject);
+    });
+
+    const result = await runs.reserve(input("run-locked", { portCandidates: [4540] }));
+    await lockerExited;
+
+    expect(result.ok).toBe(true);
+    await expect(prisma.stagingRun.count({ where: { projectId } })).resolves.toBe(1);
+    await expect(prisma.stagingPortLease.count({ where: { projectId } })).resolves.toBe(1);
+  });
+
+  it("falha persistente do banco continua sendo STAGING_RUN_DB_ERROR (nunca capacidade)", async () => {
+    const missingDbPath = path.join(
+      PRISMA_DIR,
+      `.p1b3-missing-${crypto.randomUUID()}.db`,
+    );
+    const broken = new PrismaClient({
+      datasources: {
+        db: { url: normalizeSqliteDatabaseUrl(`file:${missingDbPath}`) },
+      },
+    });
+    try {
+      await broken.$connect();
+      const capacity = new StagingCapacityService(
+        new PrismaStagingPortLeaseRepository(broken as never),
+        host,
+      );
+      const brokenRuns = new PrismaStagingRunRepository(broken as never, capacity, host, {
+        findUnavailable: async () => [],
+      });
+      const result = await brokenRuns.reserve(input("run-broken", { portCandidates: [4550] }));
+      expect(result.ok).toBe(false);
+      expect(result.issues.map((issue) => issue.code)).toEqual(["STAGING_RUN_DB_ERROR"]);
+      expect(result.issues.map((issue) => issue.code)).not.toContain("STAGING_CAPACITY_MEMORY");
+    } finally {
+      await broken.$disconnect().catch(() => undefined);
+      fs.rmSync(missingDbPath, { force: true });
+      fs.rmSync(`${missingDbPath}-journal`, { force: true });
+    }
+  });
+
+  it("concorrência entre processos distintos: uma única reserva vence sem órfãos", async () => {
+    host.snapshot = { availableCpu: 8, availableMemoryMb: 700, freeDiskMb: 20_000 };
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "korrelo-staging-proc-"));
+    const childScript = path.join(tmp, "reserve-child.cjs");
+    const repoModule = path.join(__dirname, "prisma-staging-run.repository.ts");
+    const leaseModule = path.join(__dirname, "prisma-staging-port-lease.repository.ts");
+    const capacityModule = path.join(__dirname, "../application/staging-capacity.service.ts");
+    const prismaModule = path.join(__dirname, "../../../infrastructure/prisma/prisma.service.ts");
+    fs.writeFileSync(
+      childScript,
+      `
+const { PrismaService } = require(${JSON.stringify(prismaModule)});
+const { PrismaStagingRunRepository } = require(${JSON.stringify(repoModule)});
+const { PrismaStagingPortLeaseRepository } = require(${JSON.stringify(leaseModule)});
+const { StagingCapacityService } = require(${JSON.stringify(capacityModule)});
+const [projectId, runId, port] = process.argv.slice(2);
+const policy = { maxConcurrentEnvironments: 4, maxTtlMinutes: 60, productionReservedMemoryMb: 0, productionReservedCpu: 0, productionReservedDiskMb: 0, safetyMemoryMb: 0, safetyCpu: 0, safetyDiskMb: 0 };
+(async () => {
+  const prisma = new PrismaService();
+  await prisma.$connect();
+  const host = { read: async () => ({ availableCpu: 8, availableMemoryMb: 700, freeDiskMb: 20000 }) };
+  const capacity = new StagingCapacityService(new PrismaStagingPortLeaseRepository(prisma), host);
+  const runs = new PrismaStagingRunRepository(prisma, capacity, host, { findUnavailable: async () => [] });
+  try {
+    const result = await runs.reserve({
+      projectId, deployJobId: "job-proc", runId,
+      composeProject: "korrelo-stg-" + runId,
+      planHash: "a".repeat(64), composeHash: "b".repeat(64),
+      imageReference: "korrelo-app:commit-proc",
+      app: { memoryMb: 512, cpu: 0.5, diskMb: 1024 }, dependencies: [],
+      portCandidates: [Number(port)], ttlMinutes: 30, policy,
+    });
+    console.log("RESULT:" + JSON.stringify({ ok: result.ok, issues: result.issues.map((i) => i.code) }));
+  } catch (error) {
+    console.log("RESULT:" + JSON.stringify({ ok: false, issues: ["CHILD_EXCEPTION"], error: String(error) }));
+  } finally {
+    await prisma.$disconnect();
+  }
+})();
+`,
+    );
+
+    const nodeArgs = [
+      "-r",
+      require.resolve("ts-node/register/transpile-only"),
+      childScript,
+      projectId,
+    ];
+    const childEnv = {
+      ...process.env,
+      DATABASE_URL: normalizeSqliteDatabaseUrl(`file:${dbPath}`)!,
+      TS_NODE_TRANSPILE_ONLY: "1",
+      TS_NODE_PROJECT: path.resolve(__dirname, "../../../../tsconfig.json"),
+    };
+    const runChild = (runId: string, port: number) =>
+      new Promise<{ ok: boolean; issues: string[] }>((resolve, reject) => {
+        const child = spawn(process.execPath, [...nodeArgs, runId, String(port)], {
+          cwd: path.resolve(__dirname, "../../../.."),
+          env: childEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf-8")));
+        child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf-8")));
+        child.once("error", reject);
+        child.once("exit", (code) => {
+          const line = stdout.split(/\r?\n/).find((item) => item.startsWith("RESULT:"));
+          if (!line) return reject(new Error(`child exit=${code} sem RESULT: ${stderr}`));
+          resolve(JSON.parse(line.slice("RESULT:".length)));
+        });
+      });
+
+    try {
+      const results = await Promise.all([
+        runChild("run-proc-a", 4560),
+        runChild("run-proc-b", 4561),
+      ]);
+      expect(results.filter((result) => result.ok)).toHaveLength(1);
+      const failed = results.find((result) => !result.ok)!;
+      expect(failed.issues).toContain("STAGING_CAPACITY_MEMORY");
+      await expect(prisma.stagingRun.count({ where: { projectId } })).resolves.toBe(1);
+      await expect(prisma.stagingPortLease.count({ where: { projectId } })).resolves.toBe(1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejeição por capacidade não deixa lease nem run parciais", async () => {
+    host.snapshot = { availableCpu: 8, availableMemoryMb: 700, freeDiskMb: 20_000 };
+    const first = await runs.reserve(input("run-cap-a", { portCandidates: [4570] }));
+    expect(first.ok).toBe(true);
+    const second = await runs.reserve(input("run-cap-b", { portCandidates: [4571] }));
+    expect(second.ok).toBe(false);
+    expect(second.issues.map((issue) => issue.code)).toContain("STAGING_CAPACITY_MEMORY");
+    await expect(prisma.stagingRun.count({ where: { projectId } })).resolves.toBe(1);
+    await expect(prisma.stagingPortLease.count({ where: { projectId } })).resolves.toBe(1);
+    expect(await prisma.stagingPortLease.findFirst({ where: { runId: "run-cap-b" } })).toBeNull();
   });
 
   it("falha ao criar run reverte o lease na mesma transação", async () => {
