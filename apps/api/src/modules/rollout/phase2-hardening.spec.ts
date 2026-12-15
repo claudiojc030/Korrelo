@@ -292,6 +292,9 @@ describe("fase 2 - configuração genérica da instalação", () => {
 
       const file = path.join(dir, "install-config.json");
       fs.writeFileSync(file, "{ nao-json");
+      // No POSIX a checagem de permissão restrita vem antes do parse; o
+      // arquivo de fixture precisa ter 0600 para exercitar o JSON inválido.
+      if (process.platform !== "win32") fs.chmodSync(file, 0o600);
       expect(() =>
         installConfig.loadInstallConfig({ coreRoot: dir, env: { KORRELO_INSTALL_CONFIG: file }, home: dir }),
       ).toThrow(/JSON válido/);

@@ -42,6 +42,9 @@ describe("fase 5 - GitUpdateChecker", () => {
   it("canal inválido na configuração local bloqueia sem tentar rede", async () => {
     const configPath = path.join(tmp, "install-config.json");
     fs.writeFileSync(configPath, JSON.stringify({ version: 1, update: { channel: "beta" } }));
+    // No POSIX a config local precisa de permissão restrita (0600) para que
+    // a validação chegue ao canal inválido.
+    if (process.platform !== "win32") fs.chmodSync(configPath, 0o600);
     process.env.KORRELO_INSTALL_CONFIG = configPath;
     const checker = new GitUpdateChecker();
     const status = await checker.check();
