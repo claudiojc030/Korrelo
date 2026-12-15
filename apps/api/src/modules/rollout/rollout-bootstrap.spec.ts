@@ -425,8 +425,16 @@ describe("rollout - bootstrap do primeiro rollout (executor externo -> alvo real
       const pulls = calls.filter((call) => call.command === "git" && call.args.includes("pull"));
       expect(pulls).toHaveLength(0);
       const fetches = calls.filter((call) => call.command === "git" && call.args.includes("fetch"));
-      expect(fetches).toHaveLength(1);
+      expect(fetches).toHaveLength(2);
       expect(fetches[0].args).toEqual(["-C", repos.target, "fetch", "--no-tags", "origin", repos.newSha]);
+      expect(fetches[1].args).toEqual([
+        "-C",
+        repos.target,
+        "fetch",
+        "--tags",
+        "--no-recurse-submodules",
+        "origin",
+      ]);
       const merges = calls.filter((call) => call.command === "git" && call.args.includes("merge"));
       expect(merges).toHaveLength(1);
       expect(merges[0].args).toEqual([

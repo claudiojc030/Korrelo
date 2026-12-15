@@ -1331,6 +1331,20 @@ async function executeRollout({
       );
     }
     targetUpdated = true;
+    // Traz as tags do remoto para que a versão instalada seja reconhecida
+    // pela identidade Git (tag) também em atualizações manuais por SHA exato.
+    // Best-effort: uma falha aqui não desfaz um update já aplicado.
+    const tagsFetch = await run(
+      "git",
+      ["-C", targetRepoRoot, "fetch", "--tags", "--no-recurse-submodules", "origin"],
+      { cwd: targetRepoRoot, timeoutMs: 120_000 },
+    );
+    if (tagsFetch.code !== 0) {
+      log(
+        `[rollout] aviso: não foi possível atualizar as tags locais após o git-update: ` +
+          `${String(tagsFetch.stderr || tagsFetch.stdout).trim()}`,
+      );
+    }
     const candidate = await run("git", ["-C", targetRepoRoot, "rev-parse", "HEAD"], {
       cwd: targetRepoRoot,
     });
