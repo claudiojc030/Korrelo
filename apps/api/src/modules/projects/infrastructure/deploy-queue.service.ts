@@ -264,7 +264,9 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
           at: new Date().toISOString(),
           reason,
           expiresAt: Date.now() + DRAIN_TTL_MS,
-          owner: owner?.updateRunId ?? "self-update",
+          // O rollout reconhece/adota apenas drain com owner "self-update";
+          // o updateRunId identifica a operação sem trocar o owner.
+          owner: "self-update",
           updateRunId: owner?.updateRunId ?? null,
           pid: owner?.pid ?? process.pid,
           // O runner detached grava o PID dele nesse arquivo (ele ainda não

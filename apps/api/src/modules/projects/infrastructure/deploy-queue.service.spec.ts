@@ -1558,6 +1558,29 @@ describe("DeployQueueService (fila global)", () => {
     expect(deploy.executed).toEqual(["proj-a"]);
   });
 
+  it("drain do self-update mantém owner self-update e updateRunId para o rollout adotar", async () => {
+    const repo = new InMemoryDeployJobRepository();
+    const queue = buildQueue(repo, new FakePreflight(), new FakeDeployProject());
+    const drainFile = path.join(lockDir, "worker-drain");
+    const pidFile = path.join(lockDir, "upd-1.pid");
+    const previousDrainFile = process.env.KORRELO_DRAIN_FILE;
+    process.env.KORRELO_DRAIN_FILE = drainFile;
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: process.pid }), "utf-8");
+    try {
+      await queue.drain("atualização do Korrelo", { updateRunId: "upd-1", pidFile });
+
+      const record = JSON.parse(fs.readFileSync(drainFile, "utf-8"));
+      expect(record.owner).toBe("self-update");
+      expect(record.updateRunId).toBe("upd-1");
+      expect(record.pidFile).toBe(pidFile);
+      expect(queue.isDraining()).toBe(true);
+    } finally {
+      if (previousDrainFile === undefined) delete process.env.KORRELO_DRAIN_FILE;
+      else process.env.KORRELO_DRAIN_FILE = previousDrainFile;
+      fs.rmSync(drainFile, { force: true });
+    }
+  });
+
   it("o drain expira sozinho (não trava os deploys para sempre)", async () => {
     const repo = new InMemoryDeployJobRepository();
     const deploy = new FakeDeployProject();
