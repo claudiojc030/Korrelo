@@ -60,6 +60,9 @@ class FakeOrchestrator {
   promoteCalls = 0;
   buildCalls = 0;
   startStagingCalls = 0;
+  ensureDatabaseCalls = 0;
+  ensureDatabaseConfigs: any[] = [];
+  failEnsureDatabases = false;
   failRemoveStaging = false;
   deleteJobComposeOnStaging = false;
   rollbackCalls: { previousImage: string; config?: any }[] = [];
@@ -92,6 +95,12 @@ class FakeOrchestrator {
     reservedSpace: "2GB",
   };
 
+  async ensureDatabases(config?: any, action?: any): Promise<string> {
+    this.ensureDatabaseCalls += 1;
+    this.ensureDatabaseConfigs.push({ config, action });
+    if (this.failEnsureDatabases) throw new Error("falha ao subir banco");
+    return "db ok";
+  }
   async deployStaging(config?: any): Promise<string> {
     this.lastConfig = config ?? null;
     this.lastComposeEnvContent = null;
@@ -318,11 +327,12 @@ class FakeCloner {
 }
 
 class EmptyRepository {
+  managedDatabases: any[] = [];
   async findAll(): Promise<any[]> {
     return [];
   }
-  async findAllByProjectId(): Promise<any[]> {
-    return [];
+  async findAllByProjectId(projectId?: string): Promise<any[]> {
+    return this.managedDatabases.filter((db) => !projectId || db.projectId === projectId);
   }
   async findByProjectId(): Promise<any[]> {
     return [];
@@ -379,6 +389,7 @@ describe("DeployProjectUseCase (Wave 2)", () => {
   const deployJobRepository = new FakeDeployJobRepository();
   const cloner = new FakeCloner();
   const envVarRepository = new FakeEnvVarRepository();
+  const managedDatabaseRepository = new EmptyRepository();
   const stagingDiagnostics = new FakeStagingDiagnostics();
   const imageGcAudit = new FakeImageGcAudit();
   const deployLock = { held: true, isHeldByMe(): boolean { return this.held; } };
@@ -413,7 +424,7 @@ describe("DeployProjectUseCase (Wave 2)", () => {
       orchestrator,
       healthChecker,
       envVarRepository,
-      new EmptyRepository(),
+      managedDatabaseRepository,
       deployRecordRepository,
       cloner,
       { createInstallationToken: async () => ({ token: "t", expiresAt: new Date() }) },
@@ -448,6 +459,10 @@ describe("DeployProjectUseCase (Wave 2)", () => {
 
   beforeEach(() => {
     orchestrator.stagingCalls = 0;
+    orchestrator.ensureDatabaseCalls = 0;
+    orchestrator.ensureDatabaseConfigs = [];
+    orchestrator.failEnsureDatabases = false;
+    managedDatabaseRepository.managedDatabases = [];
     envApplyState.writes = [];
     orchestrator.imageMetadataResult = null;
     orchestrator.promoteCalls = 0;
@@ -591,6 +606,64 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     // Marcador do ambiente só existe depois de promoção + health confirmados.
     expect(envApplyState.writes).toHaveLength(1);
     expect(envApplyState.writes[0].fingerprint).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("garante containers de banco gerenciado antes do staging/promocao", async () => {
+    managedDatabaseRepository.managedDatabases = [
+      {
+        id: "db-1",
+        projectId: "proj-1",
+        type: "postgres",
+        serviceName: "db",
+        username: "korrelo",
+        password: "segredo",
+        databaseName: "korrelo",
+        persistent: true,
+        memoryLimitMb: 256,
+        createdAt: new Date(),
+      },
+    ];
+    const job = makeJob();
+    await useCase.executeJob(job);
+
+    expect(orchestrator.ensureDatabaseCalls).toBe(1);
+    expect(orchestrator.ensureDatabaseConfigs[0].config.databases).toEqual(
+      expect.arrayContaining([expect.objectContaining({ serviceName: "db", type: "postgres" })]),
+    );
+    expect(orchestrator.ensureDatabaseConfigs[0].action).toEqual(
+      expect.objectContaining({
+        deployJobId: job.id,
+        projectId: "proj-1",
+        kind: "promote",
+      }),
+    );
+    expect(orchestrator.promoteCalls).toBe(1);
+  });
+
+  it("falha ao subir banco gerenciado bloqueia staging/promocao sem tocar producao", async () => {
+    managedDatabaseRepository.managedDatabases = [
+      {
+        id: "db-1",
+        projectId: "proj-1",
+        type: "postgres",
+        serviceName: "db",
+        username: "korrelo",
+        password: "segredo",
+        databaseName: "korrelo",
+        persistent: true,
+        memoryLimitMb: 256,
+        createdAt: new Date(),
+      },
+    ];
+    orchestrator.failEnsureDatabases = true;
+    const job = makeJob();
+
+    await expect(useCase.executeJob(job)).rejects.toThrow(/banco gerenciado/);
+
+    expect(orchestrator.ensureDatabaseCalls).toBe(1);
+    expect(orchestrator.stagingCalls).toBe(0);
+    expect(orchestrator.promoteCalls).toBe(0);
+    expect(orchestrator.rollbackCalls).toHaveLength(0);
   });
 
   it("falha no staging: produção intacta, runtime NÃO vira 'failed' e staging é removido", async () => {

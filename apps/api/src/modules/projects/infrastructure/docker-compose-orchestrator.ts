@@ -372,6 +372,53 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
     }
   }
 
+  /**
+   * Garante que os serviços de banco gerenciado existam e estejam rodando.
+   *
+   * O hardening passou a usar `--no-deps` em staging/promoção/rollback, então
+   * um banco recém-provisionado nunca era iniciado. Aqui subimos SOMENTE os
+   * serviços de banco nomeados no compose, com `--no-build --no-deps
+   * --no-recreate`: banco existente (rodando ou não) não é recriado; um banco
+   * novo é criado e iniciado. O container `app` não é tocado.
+   */
+  async ensureDatabases(config: DeployConfig, action?: ProductionAction): Promise<string> {
+    const services = (config.databases ?? [])
+      .map((db) => String(db.serviceName ?? "").trim())
+      .filter(Boolean);
+    if (services.length === 0) return "";
+    this.assertProductionAction(action, config, "promote");
+    const imageTag = this.requireImageTag(config, "bancos gerenciados");
+    try {
+      const { stdout, stderr } = await execFile(
+        "docker",
+        [
+          "compose",
+          ...this.composeFileArgs(config),
+          "up",
+          "-d",
+          "--no-build",
+          "--no-deps",
+          "--no-recreate",
+          ...services,
+        ],
+        {
+          cwd: config.projectPath,
+          timeout: PROMOTE_TIMEOUT_MS,
+          env: this.composeEnvironment(imageTag),
+        },
+      );
+      return combineOutput(stdout, stderr);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new InternalServerErrorException(
+        apiError(
+          "DATABASE_START_FAILED",
+          `Falha ao subir banco(s) gerenciado(s) do projeto (${services.join(", ")}): ${message}\n${execOutputOf(error)}`,
+        ),
+      );
+    }
+  }
+
   async promote(config: DeployConfig, action?: ProductionAction): Promise<string> {
     this.assertProductionAction(action, config, "promote");
     const imageTag = this.requireImageTag(config, "promoção");

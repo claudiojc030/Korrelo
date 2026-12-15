@@ -519,6 +519,32 @@ export class DeployProjectUseCase {
         // Preserva a configuração VIVA (comprovadamente em produção) antes de
         // qualquer promoção. O rollback usa este snapshot, nunca a candidata.
         await this.snapshotStableCompose(projectPath, context);
+
+        // Bancos gerenciados precisam existir antes de subir staging/app.
+        // Só os serviços de banco são iniciados, sem recriar containers
+        // existentes e sem tocar no serviço `app`.
+        if (deployConfig.databases.length > 0 && typeof this.orchestrator.ensureDatabases === "function") {
+          try {
+            const databaseLog = await this.orchestrator.ensureDatabases(deployConfig, {
+              deployJobId: job.id,
+              projectId: project.id,
+              containerName,
+              kind: "promote",
+            });
+            deployRecord = await this.deployRecordRepository.save(
+              deployRecord.appendLog(`--- bancos gerenciados ---\n${databaseLog || "sem saída"}`),
+            );
+            this.deployLogger.log("staging-start", context, "containers de banco gerenciado garantidos", {
+              services: deployConfig.databases.map((db) => db.serviceName),
+            });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            throw new DeployFailure(
+              `Falha ao garantir os containers de banco gerenciado: ${message}. A produção não foi tocada.`,
+              false,
+            );
+          }
+        }
       }
 
       // ------------------------------------------------------------------

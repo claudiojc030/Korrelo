@@ -69,3 +69,7 @@ atribui versão oficial sem aprovação do proprietário.
   pelo rollout; atualização manual por SHA exato também busca as tags locais.
 - Orçamento de memória trata o limite administrativo igual ao observado como
   preservação, não como redução.
+- Deploy de projeto com banco gerenciado garante os containers dos bancos no
+  compose (`up -d --no-build --no-deps --no-recreate` apenas dos serviços de
+  banco) antes de staging/promoção, sem recriar bancos existentes nem tocar no
+  container da aplicação.

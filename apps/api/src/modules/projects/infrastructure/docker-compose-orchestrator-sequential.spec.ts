@@ -110,6 +110,78 @@ describe("DockerComposeOrchestrator - pipeline sequencial", () => {
     ).rejects.toThrow(/KORRELO_IMAGE_TAG/);
   });
 
+  it("ensureDatabases sobe somente os servicos de banco com --no-recreate e sem tocar no app", async () => {
+    const cfg: DeployConfig = {
+      ...config(),
+      databases: [
+        {
+          type: "postgres",
+          serviceName: "db",
+          username: "korrelo",
+          password: "segredo",
+          databaseName: "korrelo",
+          memoryLimitMb: 256,
+          persistent: true,
+        },
+        {
+          type: "redis",
+          serviceName: "db-redis",
+          username: "korrelo",
+          password: "segredo",
+          databaseName: "korrelo",
+          memoryLimitMb: 128,
+          persistent: true,
+        },
+      ],
+    };
+    const output = await new DockerComposeOrchestrator().ensureDatabases(cfg, {
+      deployJobId: "job-1",
+      projectId: "8452004c",
+      containerName: cfg.containerName,
+      kind: "promote",
+    });
+
+    expect(output).toBe("ok");
+    const call = calls.find((item) => item.args.includes("up"));
+    expect(call).toBeDefined();
+    const joined = call!.args.join(" ");
+    expect(joined).toContain("up -d --no-build --no-deps --no-recreate db db-redis");
+    expect(joined).not.toMatch(/\bapp(_staging)?\b/);
+    expect(call!.args).toContain("docker-compose.korrelo.job-1.yml");
+    expect(call!.env?.KORRELO_IMAGE_TAG).toBe("commit-aaaaaaabbbbb");
+  });
+
+  it("ensureDatabases exige contexto de job e nao chama Docker sem ele", async () => {
+    const cfg: DeployConfig = {
+      ...config(),
+      databases: [
+        {
+          type: "postgres",
+          serviceName: "db",
+          username: "korrelo",
+          password: "segredo",
+          databaseName: "korrelo",
+          memoryLimitMb: 256,
+          persistent: true,
+        },
+      ],
+    };
+    await expect(new DockerComposeOrchestrator().ensureDatabases(cfg)).rejects.toThrow(/recusada/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("ensureDatabases sem bancos gerenciados nao executa Docker", async () => {
+    await expect(
+      new DockerComposeOrchestrator().ensureDatabases(config(), {
+        deployJobId: "job-1",
+        projectId: "8452004c",
+        containerName: config().containerName,
+        kind: "promote",
+      }),
+    ).resolves.toBe("");
+    expect(calls).toHaveLength(0);
+  });
+
   it("imageId devolve apenas sha256 completo e null em falha", async () => {
     const orchestrator = new DockerComposeOrchestrator();
     expect(await orchestrator.imageId("korrelo-x:commit-abc")).toBe(`sha256:${"1".repeat(64)}`);

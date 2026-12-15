@@ -200,6 +200,13 @@ export interface ContainerOrchestrator {
   // combinados do docker compose, pro histórico de deploy mostrar o log real.
   deployStaging(config: DeployConfig): Promise<string>;
   /**
+   * Garante que os containers dos bancos gerenciados existam e estejam
+   * rodando antes de subir staging/promoção. Usa somente os serviços de banco
+   * do compose, com `--no-recreate --no-deps`: nunca recria um banco existente
+   * nem toca no container `app`. Exige o contexto de um DeployJob.
+   */
+  ensureDatabases?(config: DeployConfig, action?: ProductionAction): Promise<string>;
+  /**
    * FASE 1 do pipeline sequencial (flag desligada = não usado):
    * constrói a imagem do job com `docker compose build app_staging`, SEM
    * criar/recriar container. Não toca na produção.
