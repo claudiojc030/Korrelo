@@ -39,6 +39,13 @@ export interface IsolatedBuildConfig {
   configPath: string;
 }
 
+export interface IsolatedBuildLimitsOverride {
+  memoryMb?: number;
+  cpuPercent?: number;
+  profileName?: BuildProfileName;
+  legacyOverride?: boolean;
+}
+
 export interface IsolatedBuildContext {
   builderName: string;
   profileName: BuildProfileName;
@@ -67,33 +74,53 @@ function envIntFrom(env: NodeJS.ProcessEnv, name: string, fallback: number): num
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-export function readIsolatedBuildConfig(env: NodeJS.ProcessEnv = process.env): IsolatedBuildConfig {
+export function readIsolatedBuildConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  override?: IsolatedBuildLimitsOverride | null,
+): IsolatedBuildConfig {
   const profile = resolveBuildProfile(env);
-  const memoryMb = profile.memoryMb;
-  const cpuPercent = Math.min(
+  const overrideMemory =
+    typeof override?.memoryMb === "number" && Number.isFinite(override.memoryMb) && override.memoryMb > 0
+      ? Math.round(override.memoryMb)
+      : null;
+  const memoryMb = overrideMemory ?? profile.memoryMb;
+  // Compatibilidade: sem override (perfis explícitos/legados), mantém o teto
+  // histórico de 95% de UM núcleo. Só o plano automático dimensionado pode
+  // usar mais de um núcleo (até 800% = 8 núcleos).
+  const legacyCpuPercent = Math.min(
     95,
     Math.max(
       10,
       envIntFrom(env, "KORRELO_BUILDKIT_CPU_PERCENT", profile.cpuPercent ?? DEFAULT_BUILDER_CPU_PERCENT),
     ),
   );
+  const overrideCpuPercent =
+    typeof override?.cpuPercent === "number" &&
+    Number.isFinite(override.cpuPercent) &&
+    override.cpuPercent > 0
+      ? Math.min(800, Math.max(10, Math.round(override.cpuPercent)))
+      : null;
+  const effectiveCpuPercent = overrideCpuPercent ?? legacyCpuPercent;
   const maxParallelism = Math.max(1, envIntFrom(env, "KORRELO_BUILDKIT_MAX_PARALLELISM", 1));
   const pidsLimit = Math.max(32, envIntFrom(env, "KORRELO_BUILDKIT_PIDS_LIMIT", 256));
   const cacheMax = (env.KORRELO_BUILDKIT_CACHE_MAX ?? "2GB").trim() || "2GB";
   const cpuset = (env.KORRELO_BUILDKIT_CPUSET ?? DEFAULT_BUILDER_CPUSET).trim();
   const name =
     env.KORRELO_BUILDKIT_BUILDER?.trim() ||
-    `korrelo-buildkit-v3-${memoryMb}m-${cpuPercent}p-${maxParallelism}j`;
+    `korrelo-buildkit-v3-${memoryMb}m-${effectiveCpuPercent}p-${maxParallelism}j`;
   const stateDir = env.KORRELO_BUILD_STATE_DIR?.trim() || path.join(os.tmpdir(), "korrelo-build");
   return {
     name,
     memoryMb,
-    cpuPercent,
+    cpuPercent: effectiveCpuPercent,
     cpusetCpus: cpuset.length > 0 ? cpuset : null,
     maxParallelism,
     pidsLimit,
-    profileName: profile.name,
-    legacyOverride: profile.legacyOverride === true && !env.KORRELO_BUILD_PROFILE,
+    profileName: override?.profileName ?? profile.name,
+    legacyOverride:
+      override?.legacyOverride !== undefined
+        ? override.legacyOverride
+        : profile.legacyOverride === true && !env.KORRELO_BUILD_PROFILE,
     cacheMax,
     configPath: path.join(stateDir, `${name}.buildkitd.toml`),
   };
@@ -118,8 +145,11 @@ export function computeBuildHeapMb(
  * cache da exportação/load), nunca um valor fixo independente da configuração.
  * O preflight ainda soma a margem de segurança por cima.
  */
-export function readBuildMemoryRequirementMb(env: NodeJS.ProcessEnv = process.env): number {
-  const config = readIsolatedBuildConfig(env);
+export function readBuildMemoryRequirementMb(
+  env: NodeJS.ProcessEnv = process.env,
+  override?: IsolatedBuildLimitsOverride | null,
+): number {
+  const config = readIsolatedBuildConfig(env, override);
   const auxiliaryMb = envIntFrom(env, "KORRELO_BUILD_AUX_MEMORY_MB", 256);
   const explicit = envIntFrom(env, "KORRELO_BUILD_MEMORY_REQUIREMENT_MB", 0);
   return Math.max(config.memoryMb + auxiliaryMb, explicit);
@@ -186,6 +216,7 @@ const defaultRunner: BuilderCommandRunner = {
 export class IsolatedBuildKitBuilder implements OnModuleInit {
   private readonly logger = new Logger(IsolatedBuildKitBuilder.name);
   private ensured: IsolatedBuildContext | null = null;
+  private activeConfig: IsolatedBuildConfig | null = null;
   private commands: BuilderCommandRunner;
   private cgroupReader: BuildCgroupReader | null = null;
   private cgroupReaderName: string | null = null;
@@ -219,15 +250,15 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
   }
 
   get config(): IsolatedBuildConfig {
-    return readIsolatedBuildConfig();
+    return this.activeConfig ?? readIsolatedBuildConfig();
   }
 
   /**
    * Leitor somente-leitura do cgroup do container do builder. O caminho é
    * resolvido em tempo de execução (o builder pode ser recriado).
    */
-  createCgroupReader(): BuildCgroupReader {
-    const config = this.config;
+  createCgroupReader(override?: IsolatedBuildLimitsOverride | null): BuildCgroupReader {
+    const config = override ? readIsolatedBuildConfig(process.env, override) : this.config;
     if (!this.cgroupReader || this.cgroupReaderName !== config.name) {
       this.cgroupReaderName = config.name;
       this.cgroupReader = new BuildCgroupReader({
@@ -259,7 +290,7 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
    * container. Se algo não puder ser comprovado, falha fechado: o build não
    * pode cair no builder padrão do daemon de produção.
    */
-  async ensure(): Promise<IsolatedBuildContext> {
+  async ensure(override?: IsolatedBuildLimitsOverride | null): Promise<IsolatedBuildContext> {
     if ((process.env.KORRELO_ISOLATED_BUILD ?? "").trim().toLowerCase() === "off") {
       throw new Error(
         "Build isolado está DESLIGADO por KORRELO_ISOLATED_BUILD=off. " +
@@ -267,7 +298,8 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
       );
     }
 
-    const config = this.config;
+    const config = readIsolatedBuildConfig(process.env, override);
+    this.activeConfig = config;
     if (this.ensured) {
       if (await this.cachedBuilderIsValid(this.ensured, config)) {
         return this.ensured;
@@ -361,7 +393,7 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
    * produção, volumes e bancos não são tocados.
    */
   async cancel(reason: string): Promise<BuildCancelResult> {
-    const config = this.config;
+    const config = this.activeConfig ?? this.config;
     const removed = await this.exec(buildxRemoveArgs(config.name, true), BUILDX_CANCEL_TIMEOUT_MS);
     this.ensured = null;
 
@@ -402,7 +434,7 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
    * nas imagens de produção nem em volumes comerciais.
    */
   async pruneCache(): Promise<BuildArtifactPruneOutcome> {
-    const config = this.config;
+    const config = this.activeConfig ?? this.config;
     const exists = await this.inspectBuilder(config.name);
     if (!exists) {
       return { ok: true, output: "builder isolado ausente; nada a limpar", error: null };

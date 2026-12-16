@@ -1,4 +1,4 @@
-import { ConflictException, Inject, Injectable, Logger, OnApplicationShutdown, OnModuleInit } from "@nestjs/common";
+import { ConflictException, Inject, Injectable, Logger, OnApplicationShutdown, OnModuleInit, Optional } from "@nestjs/common";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -10,6 +10,8 @@ import type { AdaptiveMemoryResult } from "../domain/adaptive-memory";
 import { WorkerLock } from "./worker-lock";
 import { resolveWorkerRuntimePaths } from "./worker-paths";
 import { ResourcePreflightService } from "./resource-preflight.service";
+import { BuildResourcePlannerService } from "./build-resource-planner.service";
+import type { BuildResourcePlan } from "../domain/build-resource-plan";
 import { readBuildMemoryRequirementMb } from "./isolated-buildkit-builder";
 import { BuildExclusiveWindow, type BuildExclusiveSnapshot } from "./build-exclusive-window";
 import { resolveBuildProfile } from "../domain/build-profile";
@@ -134,6 +136,8 @@ export interface DeployJobResourceCheck {
    * histórico em produção.
    */
   shadow: AdaptiveMemoryResult | null;
+  /** Plano automático de build (dimensionamento por medição/host). */
+  buildPlan?: BuildResourcePlan | null;
 }
 
 export interface DeployQueueStats {
@@ -199,6 +203,7 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
     private readonly lock: WorkerLock,
     private readonly preflight: ResourcePreflightService,
     private readonly deployProject: DeployProjectUseCase,
+    @Optional() private readonly buildResourcePlanner?: BuildResourcePlannerService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -900,6 +905,10 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
       productionUsageMb: numberOrNull(metrics.productionUsageMb),
       shadow:
         shadow && typeof shadow === "object" ? (shadow as AdaptiveMemoryResult) : null,
+      buildPlan:
+        metrics && typeof metrics === "object" && "buildPlan" in metrics
+          ? ((metrics as { buildPlan?: BuildResourcePlan | null }).buildPlan ?? null)
+          : null,
     };
   }
 
@@ -1175,9 +1184,55 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
     const strategy = isSequentialDeployCandidate(job.projectId, job.commitSha);
     const effectiveStagingReservationMb = strategy.eligible ? 0 : stagingReservationMb;
 
+    let buildPlan: BuildResourcePlan | null = null;
+    if (this.buildResourcePlanner) {
+      try {
+        const projectForPlan = await this.projectRepository.findById(job.projectId);
+        if (projectForPlan) {
+          buildPlan = await this.buildResourcePlanner.planForBuild({
+            project: projectForPlan,
+            productionLimitMb,
+            stagingReservationMb: effectiveStagingReservationMb,
+            commitSha: job.commitSha,
+            containerName: projectForPlan.containerName,
+          });
+        }
+      } catch (error) {
+        this.logger.warn(
+          `[deploy] não foi possível calcular o dimensionamento automático do job ${job.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    if (buildPlan?.auto && buildPlan.blocked) {
+      const message = buildPlan.diagnosis.summary;
+      this.lastPreflight = {
+        availableMemoryMb: buildPlan.diagnosis.availableHostMemoryMb,
+        requiredMemoryMb: buildPlan.diagnosis.requiredHostMemoryMb,
+        productionLimitMb,
+        productionUsageMb: null,
+        shadow: null,
+        buildPlan,
+        deployStrategy: strategy.eligible ? "sequential" : "legacy",
+        deployStrategyReason: strategy.reason,
+      };
+      this.logger.error(
+        `[deploy] job ${job.id} (projeto ${job.projectId}) BLOQUEADO pelo dimensionamento automático: ${buildPlan.diagnosis.summary}`,
+      );
+      await this.jobRepository.save(
+        job
+          .withAttempt(job.attempt + 1)
+          .withError(message, "failed"),
+      );
+      this.resourceAttempts.delete(job.id);
+      this.resourceWaitUntil.delete(job.id);
+      return;
+    }
+
     const preflight = await this.preflight.check({
       activeBuilds: 0,
-      requiredMemoryMb: readBuildMemoryRequirementMb(),
+      requiredMemoryMb: buildPlan?.builderRequirementMb ?? readBuildMemoryRequirementMb(),
       stagingReservationMb: effectiveStagingReservationMb,
       productionReservedMb,
       productionLimitMb,
@@ -1187,6 +1242,7 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
       ...(preflight.metrics as unknown as Record<string, unknown>),
       deployStrategy: strategy.eligible ? "sequential" : "legacy",
       deployStrategyReason: strategy.reason,
+      buildPlan,
     };
     this.logger.log(
       `[deploy] job ${job.id} (projeto ${job.projectId}) estratégia de preflight: ` +
@@ -1194,15 +1250,19 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
     );
 
     if (!preflight.ok) {
+      const reasonWithPlan =
+        buildPlan?.auto && preflight.reason
+          ? `${preflight.reason} Plano de build: ${buildPlan.diagnosis.summary}`
+          : preflight.reason;
       const windowAttempt = (this.resourceAttempts.get(job.id) ?? 0) + 1;
       if (windowAttempt >= MAX_RESOURCE_ATTEMPTS) {
         this.logger.error(
-          `[deploy] job ${job.id} (projeto ${job.projectId}) falhou por falta de recursos após ${windowAttempt} tentativas da janela atual: ${preflight.reason}`,
+          `[deploy] job ${job.id} (projeto ${job.projectId}) falhou por falta de recursos após ${windowAttempt} tentativas da janela atual: ${reasonWithPlan}`,
         );
         await this.jobRepository.save(
           job
             .withAttempt(job.attempt + 1)
-            .withError(`Recursos insuficientes: ${preflight.reason}`),
+            .withError(`Recursos insuficientes: ${reasonWithPlan}`, "failed"),
         );
         this.resourceAttempts.delete(job.id);
         this.resourceWaitUntil.delete(job.id);
@@ -1212,14 +1272,14 @@ export class DeployQueueService implements OnModuleInit, OnApplicationShutdown {
       this.resourceAttempts.set(job.id, windowAttempt);
       this.resourceWaitUntil.set(job.id, Date.now() + backoffMs);
       this.logger.warn(
-        `[deploy] job ${job.id} (projeto ${job.projectId}) aguardando recursos: ${preflight.reason} ` +
+        `[deploy] job ${job.id} (projeto ${job.projectId}) aguardando recursos: ${reasonWithPlan} ` +
           `(tentativa ${windowAttempt}/${MAX_RESOURCE_ATTEMPTS}, nova tentativa em ${Math.round(backoffMs / 1000)}s)`,
       );
       await this.jobRepository.save(
         job
           .withAttempt(job.attempt + 1)
           .withStage("waiting-resources")
-          .withError(preflight.reason ?? "sem recursos", "queued"),
+          .withError(reasonWithPlan ?? "sem recursos", "queued"),
       );
       return;
     }

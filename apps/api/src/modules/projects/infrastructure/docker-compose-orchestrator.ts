@@ -14,7 +14,7 @@ import type {
 import { COMPOSE_FILENAME } from "../domain/container-orchestrator";
 import { readImageRetentionExtra } from "../domain/image-gc-planner";
 import { SHARED_NETWORK } from "./docker-compose-file-builder";
-import { IsolatedBuildKitBuilder } from "./isolated-buildkit-builder";
+import { IsolatedBuildKitBuilder, type IsolatedBuildLimitsOverride } from "./isolated-buildkit-builder";
 
 const execFile = promisify(execFileCallback);
 
@@ -180,7 +180,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
    */
   async buildCandidate(config: DeployConfig): Promise<string> {
     const imageTag = this.requireImageTag(config, "build");
-    const isolation = await this.isolatedBuildEnvironment();
+    const isolation = await this.isolatedBuildEnvironment(config.buildResources);
     const build = await this.withLowPriority("docker", [
       "compose",
       ...this.composeFileArgs(config),
@@ -328,7 +328,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
   async deployStaging(config: DeployConfig): Promise<string> {    // A tag NUNCA vem de default do compose nem de .env: é exigida aqui e
     // passada explicitamente (env vence .env do projeto e env do Core).
     const imageTag = this.requireImageTag(config, "staging");
-    const isolation = await this.isolatedBuildEnvironment();
+    const isolation = await this.isolatedBuildEnvironment(config.buildResources);
     await this.ensureSharedNetwork();
     try {
       // execFile (não exec/shell): os argumentos vão direto pro processo, sem
@@ -430,7 +430,9 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
       // falhar por timeout, derrubando a produção no meio. Só rebuilda se a
       // imagem não existir (deploy sem staging, por exemplo).
       const imageExists = await this.imageExists(config);
-      const isolation = imageExists ? { env: {}, builderName: null } : await this.isolatedBuildEnvironment();
+      const isolation = imageExists
+        ? { env: {}, builderName: null }
+        : await this.isolatedBuildEnvironment(config.buildResources);
       const args = [
         "compose",
         ...this.composeFileArgs(config),
@@ -588,7 +590,9 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
    * Em produção, ausência do builder é FALHA FECHADA: nunca cair no builder
    * padrão do daemon que hospeda os containers comerciais.
    */
-  private async isolatedBuildEnvironment(): Promise<{ env: NodeJS.ProcessEnv; builderName: string | null }> {
+  private async isolatedBuildEnvironment(
+    override?: IsolatedBuildLimitsOverride | null,
+  ): Promise<{ env: NodeJS.ProcessEnv; builderName: string | null }> {
     if (!this.isolatedBuilder) {
       // Construções diretas em testes não injetam o builder. Em runtime real
       // (Nest) ele é obrigatório; sem ele o build é recusado.
@@ -599,7 +603,7 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
         "Builder BuildKit isolado indisponível. O build foi bloqueado para não usar o daemon de produção.",
       );
     }
-    const context = await this.isolatedBuilder.ensure();
+    const context = await this.isolatedBuilder.ensure(override ?? undefined);
     return { env: context.env, builderName: context.builderName };
   }
 

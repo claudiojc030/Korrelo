@@ -17,11 +17,32 @@ interface StoredProfileSummary {
   stagingMemoryLimitMb: number;
 }
 
+interface BuildPlanView {
+  mode: "auto" | "explicit-profile" | "explicit-legacy";
+  memoryMb: number;
+  cpuPercent: number;
+  blocked: boolean;
+  source: string;
+  diagnosis: {
+    code: string;
+    severity: "info" | "warning" | "blocked";
+    summary: string;
+    recommendation: {
+      kind: string;
+      summary: string;
+      minimumTotalRamMb: number | null;
+      recommendedVpsRamGb: number | null;
+      minimumCpuCores: number | null;
+    };
+  };
+}
+
 interface ResourceProfilesPanel {
   projectId: string;
   latestMeasurement: StoredProfileSummary | null;
   latestValid: StoredProfileSummary | null;
   message: string | null;
+  buildPlan?: BuildPlanView | null;
 }
 
 function Row({ label, value }: { label: string; value: React.ReactNode }) {
@@ -48,6 +69,32 @@ export async function ResourceProfilesCard({ projectId }: { projectId: string })
         <MemoryStick size={14} strokeWidth={1.75} />
         {t.resourceProfilesTitle}
       </h2>
+
+      {result.ok && result.data.buildPlan && (
+        <div className="mb-4 rounded-lg border border-border-subtle bg-background p-3">
+          <p className="mb-1 text-[12px] font-medium text-foreground">
+            {t.resourceBuildAutoTitle}
+          </p>
+          <p className="text-[12px] text-muted-foreground">
+            {t.resourceBuildAutoPlan
+              .replace("{memory}", String(result.data.buildPlan.memoryMb))
+              .replace("{cpu}", String(result.data.buildPlan.cpuPercent))}
+          </p>
+          <p
+            className={`mt-1 text-[12px] ${
+              result.data.buildPlan.blocked ? "text-destructive" : "text-muted-foreground"
+            }`}
+          >
+            {t.resourceBuildAutoStatus}: {result.data.buildPlan.diagnosis.summary}
+          </p>
+          {result.data.buildPlan.diagnosis.recommendation.kind !== "none" && (
+            <p className="mt-1 text-[12px] text-warning">
+              {t.resourceBuildAutoRecommendation}:{" "}
+              {result.data.buildPlan.diagnosis.recommendation.summary}
+            </p>
+          )}
+        </div>
+      )}
 
       {!result.ok ? (
         <p className="text-[12.5px] text-destructive">{t.resourceProfileLoadError}</p>

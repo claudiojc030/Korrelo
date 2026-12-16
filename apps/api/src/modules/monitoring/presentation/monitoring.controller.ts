@@ -1,4 +1,4 @@
-import { Controller, Get, Inject, Param, Post, Query, Body, Req, BadRequestException, NotFoundException } from "@nestjs/common";
+import { Controller, Get, Inject, Param, Post, Query, Body, Req, BadRequestException, NotFoundException, Optional } from "@nestjs/common";
 import { GetSystemMetricsUseCase } from "../application/get-system-metrics.use-case";
 import { GetMetricHistoryUseCase, type MetricHistoryRange } from "../application/get-metric-history.use-case";
 import { GetUpdateStatusUseCase } from "../application/get-update-status.use-case";
@@ -11,6 +11,7 @@ import { SELF_UPDATER, type SelfUpdater } from "../domain/self-updater";
 import { SELF_UPDATE_JOB_REPOSITORY, type SelfUpdateJobRepository } from "../domain/self-update-job.entity";
 import { ResourceHistoryService } from "../../projects/infrastructure/resource-history.service";
 import { ResourceProfileService } from "../../projects/infrastructure/resource-profile.service";
+import { BuildResourcePlannerService } from "../../projects/infrastructure/build-resource-planner.service";
 import { PROJECT_REPOSITORY, type ProjectRepository } from "../../projects/domain/project.repository";
 
 const VALID_RANGES: MetricHistoryRange[] = ["1h", "24h", "7d"];
@@ -30,6 +31,7 @@ export class MonitoringController {
     private readonly resourceHistory: ResourceHistoryService,
     private readonly resourceProfileStore: ResourceProfileService,
     @Inject(PROJECT_REPOSITORY) private readonly projects: ProjectRepository,
+    @Optional() private readonly buildResourcePlanner?: BuildResourcePlannerService,
   ) {}
 
   @Get("system")
@@ -68,7 +70,17 @@ export class MonitoringController {
     if (!project) {
       throw new NotFoundException("Projeto não encontrado.");
     }
-    return this.resourceProfileStore.describe(project.id);
+    const panel = this.resourceProfileStore.describe(project.id);
+    if (!this.buildResourcePlanner) return panel;
+    try {
+      const diagnosis = await this.buildResourcePlanner.diagnoseProject(project.id);
+      return {
+        ...panel,
+        buildPlan: diagnosis?.plan ?? null,
+      };
+    } catch {
+      return panel;
+    }
   }
 
   @Get("history")

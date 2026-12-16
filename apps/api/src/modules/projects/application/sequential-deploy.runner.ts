@@ -64,6 +64,13 @@ export interface SequentialPrepareInput {
   imageReuseEnabled?: boolean;
   /** Build Only: para após construir e verificar a imagem; nunca sobe staging. */
   buildOnly?: boolean;
+  /** Plano automático do builder (ausente = perfil explícito/legado). */
+  buildResources?: {
+    memoryMb: number;
+    cpuPercent: number;
+    profileName: "economy" | "extended" | "auto";
+    legacyOverride?: boolean;
+  };
   /** Pico/limite da fase de build (default do preflight quando omitido). */
   buildRequirementMb: number;
   /** Limite do container de staging (vira o requisito da fase). */
@@ -196,7 +203,7 @@ export class SequentialDeployRunner {
       const buildStartedAt = Date.now();
       let watchdogCancelReason: string | null = null;
       let telemetryLine = "";
-      const buildConfig = readIsolatedBuildConfig();
+      const buildConfig = readIsolatedBuildConfig(process.env, input.buildResources);
       const telemetry = new BuildTelemetryRecorder({
         build: {
           profile: buildConfig.legacyOverride ? "economy/legacy-override" : buildConfig.profileName,

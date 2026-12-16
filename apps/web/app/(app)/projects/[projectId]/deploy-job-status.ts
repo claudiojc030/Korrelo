@@ -25,12 +25,33 @@ export interface DeployJobShadowView {
   simulation?: boolean;
 }
 
+export interface DeployJobBuildPlanView {
+  mode: string;
+  memoryMb: number;
+  cpuPercent: number;
+  blocked: boolean;
+  source: string;
+  diagnosis: {
+    code: string;
+    severity: string;
+    summary: string;
+    recommendation: {
+      kind: string;
+      summary: string;
+      minimumTotalRamMb?: number | null;
+      recommendedVpsRamGb?: number | null;
+      minimumCpuCores?: number | null;
+    };
+  };
+}
+
 export interface DeployJobResourceCheckView {
   availableMemoryMb: number | null;
   requiredMemoryMb: number | null;
   productionLimitMb: number | null;
   productionUsageMb: number | null;
   shadow: DeployJobShadowView | null;
+  buildPlan?: DeployJobBuildPlanView | null;
 }
 
 export interface DeployJobRuntimeView {

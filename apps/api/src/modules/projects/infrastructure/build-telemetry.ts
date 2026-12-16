@@ -56,6 +56,10 @@ export interface BuildTelemetrySummary {
     available: boolean;
     containerId: string | null;
     peakMemoryMb: number | null;
+    /** Pico de memória anônima (working set) no cgroup do builder. */
+    anonPeakMb: number | null;
+    /** Pico de page cache (file) no cgroup; ajuda a explicar OOM por cache. */
+    filePeakMb: number | null;
     /** Pico histórico do cgroup (memory.peak); pode incluir builds anteriores. */
     cgroupPeakMemoryMb: number | null;
     maxMemoryMb: number | null;
@@ -120,6 +124,8 @@ export class BuildTelemetryRecorder {
   private builderOomObserved = false;
   private builderContainerId: string | null = null;
   private builderPeakMemoryMb: number | null = null;
+  private builderAnonPeakMb: number | null = null;
+  private builderFilePeakMb: number | null = null;
   private builderCgroupPeakMb: number | null = null;
   private builderMaxMemoryMb: number | null = null;
   private builderOomEvents = 0;
@@ -173,6 +179,8 @@ export class BuildTelemetryRecorder {
     }
     this.builderContainerId = cgroup.containerId ?? this.builderContainerId;
     this.builderPeakMemoryMb = maxNullable(this.builderPeakMemoryMb, cgroup.memoryCurrentMb);
+    this.builderAnonPeakMb = maxNullable(this.builderAnonPeakMb, cgroup.memoryAnonMb ?? null);
+    this.builderFilePeakMb = maxNullable(this.builderFilePeakMb, cgroup.memoryFileMb ?? null);
     this.builderCgroupPeakMb = maxNullable(this.builderCgroupPeakMb, cgroup.memoryPeakMb);
     this.builderMaxMemoryMb = cgroup.memoryMaxMb ?? this.builderMaxMemoryMb;
     if (cgroup.memoryEvents) {
@@ -246,6 +254,8 @@ export class BuildTelemetryRecorder {
         available: this.builderAvailable,
         containerId: this.builderContainerId,
         peakMemoryMb: this.builderPeakMemoryMb,
+        anonPeakMb: this.builderAnonPeakMb,
+        filePeakMb: this.builderFilePeakMb,
         cgroupPeakMemoryMb: this.builderCgroupPeakMb,
         maxMemoryMb: this.builderMaxMemoryMb,
         oomObserved: this.builderOomObserved,

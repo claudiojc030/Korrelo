@@ -17,6 +17,7 @@ class FakeDocker implements BuilderCommandRunner {
   builderExists = false;
   limitsCorrect = true;
   inspectMemoryMb = MEMORY_MB;
+  inspectCpuPercent = CPU_PERCENT;
   removeBuilderFails = false;
   builderContainerLingers = false;
   builderContainers: string[] | null = null;
@@ -63,7 +64,8 @@ class FakeDocker implements BuilderCommandRunner {
     }
     if (args[0] === "inspect" && args[1] === "--format") {
       const memory = this.limitsCorrect ? this.inspectMemoryMb * 1024 * 1024 : 1;
-      return ok(`${memory}|${memory}|80000|100000|no|0|${this.limitsCorrect ? 256 : 1}|true`);
+      const quota = this.limitsCorrect ? this.inspectCpuPercent * 1000 : 80000;
+      return ok(`${memory}|${memory}|${quota}|100000|no|0|${this.limitsCorrect ? 256 : 1}|true`);
     }
     if (args[0] === "update") {
       return ok();
@@ -270,5 +272,34 @@ describe("IsolatedBuildKitBuilder", () => {
     });
     expect(extended.memoryMb).toBe(1280);
     expect(extended.cpuPercent).toBe(60);
+  });
+
+  it("plano automático pode usar memória e mais de um núcleo sem afetar o teto legado de 95%", async () => {
+    const legacy = readIsolatedBuildConfig({
+      KORRELO_BUILDKIT_MEMORY_MB: "1024",
+      KORRELO_BUILDKIT_CPU_PERCENT: "200",
+    });
+    expect(legacy.cpuPercent).toBe(95);
+    expect(legacy.name).toContain("1024m-95p");
+
+    const fake = new FakeDocker();
+    fake.inspectMemoryMb = 5376;
+    fake.inspectCpuPercent = 200;
+    const context = await builderWith(fake).ensure({
+      memoryMb: 5376,
+      cpuPercent: 200,
+      profileName: "auto",
+      legacyOverride: false,
+    });
+    const create = fake.calls.find((args) => args[0] === "buildx" && args[1] === "create");
+    expect(create).toBeDefined();
+    const opts = create![create!.indexOf("--driver-opt") + 1];
+    expect(opts).toContain("memory=5376m");
+    expect(opts).toContain("memory-swap=5376m");
+    expect(opts).toContain("cpu-quota=200000");
+    expect(context.builderName).toContain("5376m-200p");
+    expect(context.profileName).toBe("auto");
+    expect(context.limits.memoryMb).toBe(5376);
+    expect(context.limits.cpuPercent).toBe(200);
   });
 });

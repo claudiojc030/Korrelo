@@ -4,7 +4,8 @@
 
 | Perfil | Memória | CPU | Ativação |
 |---|---:|---:|---|
-| Economia (padrão) | 1024 MB | 60% | automático |
+| Automático (padrão) | calculado (Next.js: 5376 MB sem histórico) | até 2 núcleos | padrão sem override |
+| Economia | 1024 MB | 60% | explícito / legado |
 | Ampliado | 1280 MB | 60% | explícita |
 
 O perfil Ampliado exige as duas variáveis:
@@ -19,7 +20,10 @@ o preflight: memória, swap, PSI, disco e reservas da produção continuam sendo
 avaliados.
 
 `KORRELO_BUILDKIT_MEMORY_MB` continua sendo um override explícito de operador.
-O default sem override é **1024 MB**, nunca calculado para cima.
+Sem nenhum override (`KORRELO_BUILD_AUTO` ausente, sem perfil e sem memória
+explícita), o padrão agora é o **dimensionamento automático** descrito em
+[`build-auto-sizing.md`](./build-auto-sizing.md). `KORRELO_BUILD_AUTO=1` força o
+modo automático mesmo quando variáveis legadas existem no ambiente.
 
 ### Conflito entre perfil e memória explícita
 

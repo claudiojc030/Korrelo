@@ -26,6 +26,16 @@ interface PreviewResult {
       blocker: string | null;
     };
   };
+  buildPlan?: {
+    mode: string;
+    memoryMb: number;
+    cpuPercent: number;
+    blocked: boolean;
+    diagnosis: {
+      summary: string;
+      recommendation: { kind: string; summary: string };
+    };
+  } | null;
   warnings?: string[];
 }
 
@@ -224,6 +234,26 @@ export function DeployButton({ projectId, onDeployed }: { projectId: string; onD
                 "{resources}",
                 smart.isolation.sharedResources.join(", "),
               )}
+            </p>
+          )}
+        </div>
+      )}
+
+      {preview?.buildPlan && (
+        <div className="rounded-md border border-border-subtle bg-background p-2 text-[11.5px] text-muted-foreground">
+          <p>
+            <span className="font-medium text-foreground">{t.projectDetail.resourceBuildAutoTitle}: </span>
+            {t.projectDetail.resourceBuildAutoPlan
+              .replace("{memory}", String(preview.buildPlan.memoryMb))
+              .replace("{cpu}", String(preview.buildPlan.cpuPercent))}
+          </p>
+          <p className={preview.buildPlan.blocked ? "text-destructive" : ""}>
+            {t.projectDetail.resourceBuildAutoStatus}: {preview.buildPlan.diagnosis.summary}
+          </p>
+          {preview.buildPlan.diagnosis.recommendation.kind !== "none" && (
+            <p className="text-warning">
+              {t.projectDetail.resourceBuildAutoRecommendation}:{" "}
+              {preview.buildPlan.diagnosis.recommendation.summary}
             </p>
           )}
         </div>

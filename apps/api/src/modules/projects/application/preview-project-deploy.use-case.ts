@@ -18,6 +18,8 @@ import {
   isStagingIsolationRequired,
 } from "../domain/staging-isolation";
 import { resolveProjectRuntimeIsolation } from "../domain/project-isolation";
+import { BuildResourcePlannerService } from "../infrastructure/build-resource-planner.service";
+import type { BuildResourcePlan } from "../domain/build-resource-plan";
 import {
   describeSequentialBuildMode,
   isSequentialBuildEnabledForProject,
@@ -128,6 +130,8 @@ export class PreviewProjectDeployUseCase {
     @Optional()
     @Inject(CONTAINER_INSPECTOR)
     private readonly containerInspector?: ContainerInspector,
+    @Optional()
+    private readonly buildResourcePlanner?: BuildResourcePlannerService,
   ) {}
 
   async execute(projectId: string, options: { commit?: string | null; branch?: string | null } = {}) {
@@ -246,8 +250,23 @@ export class PreviewProjectDeployUseCase {
       warnings.push(stagingHealthTimeout.note);
     }
 
+    let buildPlan: BuildResourcePlan | null = null;
+    if (this.buildResourcePlanner) {
+      try {
+        buildPlan = await this.buildResourcePlanner.planForBuild({
+          project,
+          productionLimitMb: plan.productionLimitMb,
+          stagingReservationMb: 0,
+          containerName: project.containerName,
+        });
+      } catch {
+        buildPlan = null;
+      }
+    }
+
     return {
       dryRun: true,
+      buildPlan,
       project: {
         id: project.id,
         name: project.name,

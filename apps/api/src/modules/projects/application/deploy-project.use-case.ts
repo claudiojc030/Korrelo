@@ -40,6 +40,11 @@ import {
   readIsolatedBuildConfig,
 } from "../infrastructure/isolated-buildkit-builder";
 import { computeBuildFingerprint } from "../infrastructure/build-fingerprint";
+import { BuildResourcePlannerService } from "../infrastructure/build-resource-planner.service";
+import {
+  formatBuildResourcePlan,
+  type BuildResourcePlan,
+} from "../domain/build-resource-plan";
 import {
   getProjectSecretsDir,
   getProjectSecretsPath,
@@ -220,6 +225,12 @@ export class DeployProjectUseCase {
      */
     @Optional()
     private readonly envApplyState: EnvApplyStateStore | null = null,
+    /**
+     * Dimensionamento automático de recursos do build (opcional: testes
+     * antigos sem ele mantêm o caminho legado/perfil explícito).
+     */
+    @Optional()
+    private readonly buildResourcePlanner: BuildResourcePlannerService | null = null,
   ) {}
 
   async executeJob(job: DeployJob): Promise<void> {
@@ -268,6 +279,7 @@ export class DeployProjectUseCase {
     let deployRecord = await this.deployRecordRepository.save(DeployRecord.start(project.id, job.trigger));
 
     let deployConfig: DeployConfig | null = null;
+    let buildPlan: BuildResourcePlan | null = null;
     let promoted = false;
     let rollbackSucceeded = false;
     let stagingRemoved = false;
@@ -419,6 +431,39 @@ export class DeployProjectUseCase {
 
       const runtimeIsolation = resolveProjectRuntimeIsolation(project.id);
 
+      // Dimensionamento automático do build ANTES de gerar/gravar qualquer
+      // compose ou tocar em container. Usa histórico real do projeto + host.
+      if (this.buildResourcePlanner) {
+        buildPlan = await this.buildResourcePlanner.planForBuild({
+          project,
+          productionLimitMb: plan.productionLimitMb,
+          stagingReservationMb: 0,
+          commitSha: prepared.sha,
+          containerName: project.containerName,
+        });
+        const planLine = formatBuildResourcePlan(buildPlan);
+        this.deployLogger.log("fetching", context, buildPlan.diagnosis.summary, {
+          mode: buildPlan.mode,
+          builderMemoryMb: buildPlan.memoryMb,
+          builderCpuPercent: buildPlan.cpuPercent,
+          requiredHostMemoryMb: buildPlan.requiredHostMemoryMb,
+          availableHostMemoryMb: buildPlan.availableHostMemoryMb,
+          diagnosis: buildPlan.diagnosis.code,
+        });
+        deployRecord = await this.deployRecordRepository.save(
+          deployRecord.appendLog(
+            `${planLine}\n[build-plan] diagnóstico: ${buildPlan.diagnosis.summary}` +
+              (buildPlan.evidence.length > 0 ? `\n[build-plan] evidências: ${buildPlan.evidence.join("; ")}` : ""),
+          ),
+        );
+        if (buildPlan.blocked) {
+          throw new DeployFailure(
+            buildPlan.diagnosis.summary,
+            false,
+          );
+        }
+      }
+
       // Dockerfile próprio do projeto tem precedência (o dono do projeto
       // sabe o que está fazendo) - mas o .dockerignore obrigatório já foi
       // garantido acima (o segredo NÃO entra no contexto).
@@ -428,7 +473,7 @@ export class DeployProjectUseCase {
       if (!hasCustomDockerfile) {
         const { dockerfile, dockerignore: generatedIgnore } = this.dockerfileGenerator.generate(stack, {
           useCacheMounts: await this.orchestrator.supportsBuildKit(),
-          buildMemoryMb: computeBuildHeapMb(readIsolatedBuildConfig().memoryMb),
+          buildMemoryMb: computeBuildHeapMb(buildPlan?.memoryMb ?? readIsolatedBuildConfig().memoryMb),
         });
         await fs.writeFile(dockerfilePath, dockerfile, "utf-8");
         if (!(await fileExists(path.join(projectPath, ".dockerignore")))) {
@@ -464,6 +509,16 @@ export class DeployProjectUseCase {
         containerPort: stack.recommendedPort ?? 3000,
         memoryLimitMb: plan.productionLimitMb,
         buildFingerprint,
+        ...(buildPlan?.auto
+          ? {
+              buildResources: {
+                memoryMb: buildPlan.memoryMb,
+                cpuPercent: buildPlan.cpuPercent,
+                profileName: buildPlan.profileName,
+                legacyOverride: buildPlan.legacyOverride,
+              },
+            }
+          : {}),
         isolation: runtimeIsolation.enabled
           ? {
               enabled: true,
@@ -634,7 +689,8 @@ export class DeployProjectUseCase {
             productionLimitMb: plan.productionLimitMb,
             productionContainerName: project.containerName,
             productionImage: project.currentImage,
-            buildRequirementMb: readBuildMemoryRequirementMb(),
+            buildRequirementMb: buildPlan?.builderRequirementMb ?? readBuildMemoryRequirementMb(),
+            ...(buildPlan?.auto ? { buildResources: deployConfig.buildResources } : {}),
             stagingRequirementMb: plan.stagingLimitMb,
             buildOnly,
             log: (message) => this.deployLogger.log("staging-start", context, message),
@@ -705,11 +761,13 @@ export class DeployProjectUseCase {
           }
           const hostWait = await this.resourcePreflight.waitForSafeHost({
             // A política é a MESMA do preflight da fila: requisito base do
-            // build (1024) + o HEADROOM da produção (limite - uso atual) +
-            // margem + staging. MemAvailable já desconta o consumo atual, por
-            // isso o limite inteiro da produção não é somado de novo.
+            // build (plano automático ou 1024) + o HEADROOM da produção
+            // (limite - uso atual) + margem + staging. MemAvailable já
+            // desconta o consumo atual, por isso o limite inteiro da produção
+            // não é somado de novo.
             productionLimitMb: plan.productionLimitMb,
             productionContainerName: project.containerName,
+            requiredMemoryMb: buildPlan?.builderRequirementMb,
             requiredDiskMb: undefined,
             stagingReservationMb: plan.stagingLimitMb,
             log: (message) => this.deployLogger.log("staging-start", context, message),
@@ -769,6 +827,7 @@ export class DeployProjectUseCase {
           const hostWait = await this.resourcePreflight.waitForSafeHost({
             productionLimitMb: plan.productionLimitMb,
             productionContainerName: project.containerName,
+            requiredMemoryMb: buildPlan?.builderRequirementMb,
             requiredDiskMb: undefined,
             stagingReservationMb: 0,
             log: (message) => this.deployLogger.log("staging-start", context, message),

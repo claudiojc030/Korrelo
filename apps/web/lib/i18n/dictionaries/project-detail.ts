@@ -32,6 +32,10 @@ export interface ProjectDetailDict {
   createdAt: string;
   resourceUsage: string;
   resourceProfilesTitle: string;
+  resourceBuildAutoTitle: string;
+  resourceBuildAutoRecommendation: string;
+  resourceBuildAutoStatus: string;
+  resourceBuildAutoPlan: string;
   resourceProfileNotMeasured: string;
   resourceProfileNoValid: string;
   resourceProfileLatestValid: string;
@@ -174,6 +178,10 @@ export const projectDetailEn: ProjectDetailDict = {
   createdAt: "Created at",
   resourceUsage: "Resource usage",
   resourceProfilesTitle: "Build and staging profile",
+  resourceBuildAutoTitle: "Automatic build sizing",
+  resourceBuildAutoRecommendation: "Infrastructure recommendation",
+  resourceBuildAutoStatus: "Diagnosis",
+  resourceBuildAutoPlan: "Selected builder: {memory} MB / {cpu}% CPU",
   resourceProfileNotMeasured: "Build profile not measured yet.",
   resourceProfileNoValid: "No valid measurement available for this project.",
   resourceProfileLatestValid: "Latest valid measurement",
@@ -318,6 +326,10 @@ export const projectDetailPt: ProjectDetailDict = {
   createdAt: "Criado em",
   resourceUsage: "Consumo de recursos",
   resourceProfilesTitle: "Perfil de build e staging",
+  resourceBuildAutoTitle: "Dimensionamento automático do build",
+  resourceBuildAutoRecommendation: "Recomendação de infraestrutura",
+  resourceBuildAutoStatus: "Diagnóstico",
+  resourceBuildAutoPlan: "Builder selecionado: {memory} MB / {cpu}% CPU",
   resourceProfileNotMeasured: "Perfil de build ainda não medido.",
   resourceProfileNoValid: "Nenhuma medição válida disponível para este projeto.",
   resourceProfileLatestValid: "Última medição válida",

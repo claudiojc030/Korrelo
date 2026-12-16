@@ -11,10 +11,14 @@ O SequentialDeployRunner usa um builder Buildx `docker-container` separado do
 daemon de produção. O Compose recebe `BUILDX_BUILDER` e roda o build no builder
 limitado.
 
-Limites padrão:
+## Limites padrão
 
-- memória: `min(1536 MB, max(512 MB, 25% da RAM total))`, ajustável em
-  `KORRELO_BUILDKIT_MEMORY_MB`
+Para novos deploys em modo automático, memória e CPU vêm do plano calculado
+(`docs/ops/build-auto-sizing.md`); os valores abaixo continuam valendo no modo
+explícito/legado:
+
+- memória: `KORRELO_BUILDKIT_MEMORY_MB` ou perfil explícito (Economy 1024 MB /
+  Extended 1280 MB)
 - CPU: `KORRELO_BUILDKIT_CPU_PERCENT=70` de um núcleo
 - cpuset: omitido por padrão; use `KORRELO_BUILDKIT_CPUSET` apenas se quiser
   fixar CPUs específicas

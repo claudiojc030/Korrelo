@@ -10,7 +10,7 @@
  * houver margem de memória, CPU, swap, PSI e disco.
  */
 
-export type BuildProfileName = "economy" | "extended";
+export type BuildProfileName = "economy" | "extended" | "auto";
 
 export interface BuildProfile {
   name: BuildProfileName;

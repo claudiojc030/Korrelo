@@ -118,6 +118,7 @@ import { PrismaDeployJobRepository } from "./infrastructure/prisma-deploy-job.re
 import { DeployQueueService } from "./infrastructure/deploy-queue.service";
 import { WorkerLock } from "./infrastructure/worker-lock";
 import { ResourcePreflightService } from "./infrastructure/resource-preflight.service";
+import { BuildResourcePlannerService } from "./infrastructure/build-resource-planner.service";
 import { ResourceHistoryService } from "./infrastructure/resource-history.service";
 import { ResourceProfileService } from "./infrastructure/resource-profile.service";
 import { SequentialDeployRunner } from "./application/sequential-deploy.runner";
@@ -234,6 +235,7 @@ import {
     WorkerLock,
     ResourceHistoryService,
     ResourceProfileService,
+    BuildResourcePlannerService,
     ResolveDeployCommitUseCase,
     {
       // Runner puro do pipeline sequencial. Só é usado quando
@@ -334,6 +336,6 @@ import {
     { provide: DATABASE_RESTORER, useClass: ScriptDatabaseRestorer },
     { provide: DEPLOY_JOB_REPOSITORY, useClass: PrismaDeployJobRepository },
   ],
-  exports: [PROJECT_REPOSITORY, DEPLOY_JOB_REPOSITORY, DeployQueueService, ResourceHistoryService, ResourceProfileService],
+  exports: [PROJECT_REPOSITORY, DEPLOY_JOB_REPOSITORY, DeployQueueService, ResourceHistoryService, ResourceProfileService, BuildResourcePlannerService],
 })
 export class ProjectsModule {}

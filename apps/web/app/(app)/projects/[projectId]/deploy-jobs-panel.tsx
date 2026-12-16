@@ -185,9 +185,23 @@ export function DeployJobsPanel({ projectId }: { projectId: string }) {
                 )}
               </div>
               {job.errorMessage && (
-                <p className="mt-1 text-[12px] text-muted-foreground" title={job.errorMessage}>
+                <p className="mt-1 whitespace-pre-wrap text-[12px] text-muted-foreground" title={job.errorMessage}>
                   {job.errorMessage}
                 </p>
+              )}
+              {job.runtime?.resourceCheck?.buildPlan && (
+                <div className="mt-1 space-y-0.5 text-[11.5px] text-muted-foreground">
+                  <p>
+                    <span className="font-medium text-foreground">{t.projectDetail.resourceBuildAutoStatus}: </span>
+                    {job.runtime.resourceCheck.buildPlan.diagnosis.summary}
+                  </p>
+                  {job.runtime.resourceCheck.buildPlan.diagnosis.recommendation.kind !== "none" && (
+                    <p className="text-warning">
+                      <span className="font-medium">{t.projectDetail.resourceBuildAutoRecommendation}: </span>
+                      {job.runtime.resourceCheck.buildPlan.diagnosis.recommendation.summary}
+                    </p>
+                  )}
+                </div>
               )}
               {waiting && job.runtime?.resourceCheck && (
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground">

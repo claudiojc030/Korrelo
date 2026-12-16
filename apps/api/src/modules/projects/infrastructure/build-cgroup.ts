@@ -59,6 +59,12 @@ export interface BuildCgroupSample {
   memoryPeakMb: number | null;
   memoryMaxMb: number | null;
   memoryHighMb: number | null;
+  /** Pico/uso de memória anônima (working set) via memory.stat, quando lido. */
+  memoryAnonMb?: number | null;
+  /** Páginas de arquivo (cache reclaimável) no cgroup do builder. */
+  memoryFileMb?: number | null;
+  /** Slab/kernel no cgroup. */
+  memorySlabMb?: number | null;
   memoryEvents: BuildCgroupEvents | null;
   memoryPressure: MemoryPressure;
   cpuStat: BuildCgroupCpuStat | null;
@@ -109,6 +115,9 @@ function unavailable(
     memoryPeakMb: null,
     memoryMaxMb: null,
     memoryHighMb: null,
+    memoryAnonMb: null,
+    memoryFileMb: null,
+    memorySlabMb: null,
     memoryEvents: null,
     memoryPressure: { available: false, someAvg10: null, fullAvg10: null },
     cpuStat: null,
@@ -175,6 +184,27 @@ export function parseCpuStat(raw: string): BuildCgroupCpuStat {
   };
 }
 
+export function parseMemoryStat(raw: string): {
+  anonMb: number | null;
+  fileMb: number | null;
+  slabMb: number | null;
+} {
+  const values = new Map<string, number>();
+  for (const line of raw.split(/\r?\n/)) {
+    const [key, value] = line.trim().split(/\s+/);
+    if (!key || value === undefined) continue;
+    const parsed = Number.parseInt(value, 10);
+    if (Number.isFinite(parsed)) values.set(key, parsed);
+  }
+  const toMb = (key: string): number | null => {
+    const value = values.get(key);
+    return value !== undefined && Number.isFinite(value) && value >= 0
+      ? Math.round(value / 1024 / 1024)
+      : null;
+  };
+  return { anonMb: toMb("anon"), fileMb: toMb("file"), slabMb: toMb("slab") };
+}
+
 export class BuildCgroupReader {
   private readonly containerName: string;
   private readonly cgroupRoot: string;
@@ -233,6 +263,8 @@ export class BuildCgroupReader {
     const pressure = results.get("memory.pressure");
     const cpu = results.get("cpu.stat");
     const parsedPressure = pressure?.value ? parsePsiMemory(pressure.value) : null;
+    const statRead = await this.read(path.join(located.cgroupPath, "memory.stat"));
+    const parsedStat = statRead.ok && statRead.value ? parseMemoryStat(statRead.value) : null;
 
     return {
       available: true,
@@ -245,6 +277,9 @@ export class BuildCgroupReader {
       memoryPeakMb: parseMb(results.get("memory.peak")?.value ?? null),
       memoryMaxMb: parseMb(results.get("memory.max")?.value ?? null),
       memoryHighMb: parseMb(results.get("memory.high")?.value ?? null),
+      memoryAnonMb: parsedStat?.anonMb ?? null,
+      memoryFileMb: parsedStat?.fileMb ?? null,
+      memorySlabMb: parsedStat?.slabMb ?? null,
       memoryEvents: events?.value ? parseMemoryEvents(events.value) : null,
       memoryPressure: parsedPressure
         ? { available: true, someAvg10: parsedPressure.someAvg10, fullAvg10: parsedPressure.fullAvg10 }

@@ -81,6 +81,16 @@ export interface DeployConfig {
   containerPort: number;
   memoryLimitMb: number;
   /**
+   * Plano de recursos do builder isolado calculado para ESTE deploy (modo
+   * automático). Ausente mantém o perfil explícito/legado de compatibilidade.
+   */
+  buildResources?: {
+    memoryMb: number;
+    cpuPercent: number;
+    profileName: "economy" | "extended" | "auto";
+    legacyOverride?: boolean;
+  };
+  /**
    * Fingerprint dos inputs de build (commit + Dockerfile + .dockerignore +
    * configuração da stack). Vai como label da imagem para validar reuso.
    */
