@@ -234,4 +234,23 @@ describe("DockerComposeFileBuilder (Wave 2)", () => {
     expect(compose).toContain(`        korrelo.buildFingerprint: "${"f".repeat(64)}"`);
     expect(compose.match(/korrelo\.buildFingerprint/g)).toHaveLength(2);
   });
+
+  it("slot candidato blue-green usa mesma imagem/limites de produção, porta alternativa e sem env de staging", () => {
+    const compose = builder.build(
+      baseConfig({
+        candidate: { containerName: "korrelo-app-1234abcd-candidate", hostPort: 3102 },
+        buildFingerprint: "f".repeat(64),
+      }),
+      "Node.js",
+    );
+    expect(compose).toContain("  app_candidate:");
+    const candidateBlock = compose.slice(compose.indexOf("  app_candidate:"));
+    expect(candidateBlock).toContain("container_name: korrelo-app-1234abcd-candidate");
+    expect(candidateBlock).toContain('127.0.0.1:3102:3000');
+    expect(candidateBlock).toContain('restart: "no"');
+    expect(candidateBlock).toContain('korrelo.ephemeral: "true"');
+    expect(candidateBlock).toContain("mem_limit: 700m");
+    expect(candidateBlock).not.toContain("KORRELO_DEPLOY_ENV");
+    expect(candidateBlock).not.toContain("app_staging");
+  });
 });

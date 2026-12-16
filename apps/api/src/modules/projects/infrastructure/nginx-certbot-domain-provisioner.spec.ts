@@ -69,4 +69,36 @@ describe("NginxCertbotDomainProvisioner (helper restrito)", () => {
     const sudoCalls = mockedExecFile.mock.calls.filter((call) => call[0] === "sudo");
     expect((sudoCalls[0]?.[1] as string[]) ?? []).toEqual(["systemctl", "reload", "nginx"]);
   });
+
+  it("switchPort troca o proxy_pass de todas as portas e recarrega o nginx", async () => {
+    const file = path.join(sitesDir, "troca.exemplo.conf");
+    fs.mkdirSync(sitesDir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      [
+        "server { listen 80; server_name troca.exemplo; location / { proxy_pass http://127.0.0.1:3100; } }",
+        "server { listen 443 ssl; server_name troca.exemplo; location / { proxy_pass http://127.0.0.1:3100; } }",
+      ].join("\n"),
+      "utf-8",
+    );
+    await (provisioner as unknown as {
+      switchPort: (domains: string[], from: number, to: number) => Promise<void>;
+    }).switchPort(["troca.exemplo"], 3100, 3200);
+    const updated = fs.readFileSync(file, "utf-8");
+    expect(updated).toContain("proxy_pass http://127.0.0.1:3200;");
+    expect(updated).not.toContain("127.0.0.1:3100");
+    const sudoCalls = mockedExecFile.mock.calls.filter((call) => call[0] === "sudo");
+    expect((sudoCalls[0]?.[1] as string[]) ?? []).toEqual(["systemctl", "reload", "nginx"]);
+  });
+
+  it("switchPort recusa arquivo que não aponta para a porta de origem", async () => {
+    const file = path.join(sitesDir, "mismatch.exemplo.conf");
+    fs.mkdirSync(sitesDir, { recursive: true });
+    fs.writeFileSync(file, "server { location / { proxy_pass http://127.0.0.1:9999; } }", "utf-8");
+    await expect(
+      (provisioner as unknown as {
+        switchPort: (domains: string[], from: number, to: number) => Promise<void>;
+      }).switchPort(["mismatch.exemplo"], 3100, 3200),
+    ).rejects.toThrow(/não está apontando/);
+  });
 });

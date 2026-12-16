@@ -58,6 +58,21 @@ export interface StagingServiceConfig {
 }
 
 /**
+ * Slot temporário de produção (blue-green): mesma configuração de produção do
+ * `app`, em outra porta local, enquanto o container atual continua atendendo.
+ */
+export interface CandidateServiceConfig {
+  containerName: string;
+  hostPort: number;
+}
+
+export interface CandidateAction {
+  deployJobId: string;
+  projectId: string;
+  candidateContainerName: string;
+}
+
+/**
  * Healthcheck Docker do container.
  *
  * Configurável por projeto e CONSERVADOR por padrão: só é aplicado quando
@@ -104,6 +119,11 @@ export interface DeployConfig {
   // container à parte) ANTES de mexer na versão em produção. Ver
   // DeployProjectUseCase e deployStaging/promote abaixo.
   staging: StagingServiceConfig;
+  /**
+   * Slot blue-green opcional (promoção sem trocar o container atual antes do
+   * healthcheck). Presente só em jobs com troca de tráfego habilitada.
+   */
+  candidate?: CandidateServiceConfig;
   // --- Wave 2 -------------------------------------------------------
   // Nome da imagem (sem tag) - a tag é a versão (commit).
   imageName?: string;
@@ -254,6 +274,15 @@ export interface ContainerOrchestrator {
   // não é um build novo) - esse é o único momento em que a versão em produção
   // é trocada.
   promote(config: DeployConfig, action?: ProductionAction): Promise<string>;
+  /** Blue-green: sobe o slot candidato de produção em outra porta, sem tocar no `app` atual. */
+  startCandidate?(config: DeployConfig, action?: CandidateAction): Promise<string>;
+  /** Remove o slot candidato (idempotente). */
+  removeCandidate?(config: DeployConfig): Promise<void>;
+  /** Renomeia container (para preservar o antigo como `-previous` durante o switch). */
+  renameContainer?(from: string, to: string): Promise<void>;
+  stopContainer?(name: string): Promise<void>;
+  startContainer?(name: string): Promise<void>;
+  removeContainer?(name: string): Promise<void>;
   // Rollback: volta a produção para a imagem anterior (que já está no
   // servidor). NÃO mexe em volume nem em banco. Deve ser chamado com
   // `config.composeFilePath` apontando para o compose ESTÁVEL (configuração

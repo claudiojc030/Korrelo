@@ -148,8 +148,8 @@ export class StagingCleanupService implements OnModuleInit {
         continue;
       }
 
-      // Confirmação extra: só remove container de TESTE pelo nome.
-      if (!candidate.name.endsWith("-staging")) {
+      // Confirmação extra: só remove container de TESTE/CANDIDATO pelo nome.
+      if (!candidate.name.endsWith("-staging") && !candidate.name.endsWith("-candidate")) {
         skipped.push(candidate.name);
         this.logger.warn(
           `[deploy] container "${candidate.name}" tem a label efêmera mas não parece de teste - NÃO removido`,

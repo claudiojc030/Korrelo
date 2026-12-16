@@ -237,6 +237,35 @@ export class DockerComposeFileBuilder {
       ...stagingHealthcheckBlock,
     ];
 
+    if (config.candidate) {
+      lines.push(
+        // Slot blue-green de produção: mesma imagem/env/volumes/limites do
+        // `app`, em outra porta local. NÃO recebe KORRELO_DEPLOY_ENV=staging.
+        "  app_candidate:",
+        ...(imageLine ? [imageLine] : []),
+        `    container_name: ${config.candidate.containerName}`,
+        '    restart: "no"',
+        "    env_file:",
+        `      - ${envFilePath}`,
+        "    environment:",
+        `      NODE_OPTIONS: "${nodeOptions}"`,
+        "    ports:",
+        `      - "127.0.0.1:${config.candidate.hostPort}:${config.containerPort}"`,
+        "    volumes:",
+        `      - ${UPLOADS_VOLUME}:${UPLOADS_MOUNT_PATH}`,
+        `    mem_limit: ${config.memoryLimitMb}m`,
+        ...memswapBlock,
+        ...appResourceLimits,
+        "    labels:",
+        `      ${KORRELO_EPHEMERAL_LABEL}: "true"`,
+        ...labels,
+        ...appNetworks,
+        ...dependsOnDb,
+        ...LOGGING_BLOCK,
+        ...healthcheckBlock,
+      );
+    }
+
     for (const db of config.databases) {
       const { serviceLines, volumeName } = this.buildDatabaseService(db);
       lines.push(...serviceLines);

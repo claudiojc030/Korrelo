@@ -69,6 +69,16 @@ class FakeOrchestrator {
   removeStagingCalls = 0;
   removeStagingConfigs: any[] = [];
   promoteConfigs: any[] = [];
+  startCandidateCalls = 0;
+  startCandidateConfigs: any[] = [];
+  removeCandidateCalls = 0;
+  stopContainerCalls: string[] = [];
+  startContainerCalls: string[] = [];
+  removeContainerCalls: string[] = [];
+  renameCalls: { from: string; to: string }[] = [];
+  failStartCandidate = false;
+  failStopContainer = false;
+  failRemoveContainer = false;
   pruneCalls: { protectedImages: string[] }[] = [];
   failStaging = false;
   failPromote = false;
@@ -154,6 +164,29 @@ class FakeOrchestrator {
     if (this.failPromote) throw new Error("falha no promote");
     return "promote ok";
   }
+  async startCandidate(config?: any, action?: any): Promise<string> {
+    this.startCandidateCalls += 1;
+    this.startCandidateConfigs.push({ config: config ?? null, action: action ?? null });
+    if (this.failStartCandidate) throw new Error("falha ao subir candidato");
+    return "candidate ok";
+  }
+  async removeCandidate(): Promise<void> {
+    this.removeCandidateCalls += 1;
+  }
+  async stopContainer(name: string): Promise<void> {
+    this.stopContainerCalls.push(name);
+    if (this.failStopContainer) throw new Error("falha ao parar container");
+  }
+  async startContainer(name: string): Promise<void> {
+    this.startContainerCalls.push(name);
+  }
+  async removeContainer(name: string): Promise<void> {
+    this.removeContainerCalls.push(name);
+    if (this.failRemoveContainer) throw new Error("falha ao remover container");
+  }
+  async renameContainer(from: string, to: string): Promise<void> {
+    this.renameCalls.push({ from, to });
+  }
   async rollback(config: unknown, previousImage: string): Promise<string> {
     this.rollbackCalls.push({ previousImage, config });
     if (this.failRollback) throw new Error("falha no rollback");
@@ -185,6 +218,15 @@ class FakeOrchestrator {
     return "";
   }
   order: string[] | null = null;
+}
+
+class FakeDomainProvisioner {
+  calls: { domains: string[]; fromPort: number; toPort: number }[] = [];
+  failAtCall: number | null = null;
+  async switchPort(domains: string[], fromPort: number, toPort: number): Promise<void> {
+    this.calls.push({ domains: domains.slice(), fromPort, toPort });
+    if (this.failAtCall === this.calls.length) throw new Error("falha ao recarregar nginx");
+  }
 }
 
 class FakeHealthChecker {
@@ -468,6 +510,16 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     orchestrator.promoteCalls = 0;
     orchestrator.buildCalls = 0;
     orchestrator.startStagingCalls = 0;
+    orchestrator.startCandidateCalls = 0;
+    orchestrator.startCandidateConfigs = [];
+    orchestrator.removeCandidateCalls = 0;
+    orchestrator.stopContainerCalls = [];
+    orchestrator.startContainerCalls = [];
+    orchestrator.removeContainerCalls = [];
+    orchestrator.renameCalls = [];
+    orchestrator.failStartCandidate = false;
+    orchestrator.failStopContainer = false;
+    orchestrator.failRemoveContainer = false;
     orchestrator.failRemoveStaging = false;
     orchestrator.deleteJobComposeOnStaging = false;
     orchestrator.stagingImageId = SEQUENTIAL_IMAGE_ID;
@@ -1895,5 +1947,220 @@ describe("DeployProjectUseCase (Wave 2)", () => {
     } finally {
       delete process.env.KORRELO_STAGING_REQUIRE_ISOLATION;
     }
+  });
+
+  describe("promoção blue-green (domínio + pipeline sequencial)", () => {
+    function setupBlueGreen() {
+      process.env.KORRELO_SEQUENTIAL_BUILD = "1";
+      const base = projectRepository.project!;
+      projectRepository.project = base
+        .withDomain("mesatta.lab", "active")
+        .withDeployment("korrelo-meu-projeto-proj-1", 3200)
+        .withRuntimeObservation({
+          productionMemoryLimitMb: 1024,
+          runtimeSnapshot: null,
+          grandfathered: false,
+          grandfatheredAt: null,
+          runtimeDriftDetected: false,
+          runtimeDriftDetails: null,
+        });
+      orchestrator.defaultProductionState = {
+        kind: "known",
+        containerId: "cid-producao",
+        imageReference: projectRepository.project!.currentImage,
+        imageId: SEQUENTIAL_IMAGE_ID,
+        running: true,
+      };
+      const provisioner = new FakeDomainProvisioner();
+      (useCase as any).domainProvisioner = provisioner;
+      (useCase as any).domainAliasRepository = {
+        findByProjectId: async () => ["alias.mesatta.lab"],
+        findByDomain: async () => null,
+        add: async () => {},
+        remove: async () => {},
+        removeAllByProjectId: async () => {},
+      };
+      const preflight = (useCase as any).resourcePreflight;
+      const spy = jest.spyOn(preflight, "waitForSafeHost");
+      spy.mockResolvedValue({ safe: true, reason: null, waitedSec: 0, attempts: 1 });
+      return {
+        provisioner,
+        spy,
+        cleanup() {
+          spy.mockRestore();
+          delete process.env.KORRELO_SEQUENTIAL_BUILD;
+          (useCase as any).domainProvisioner = undefined;
+          (useCase as any).domainAliasRepository = undefined;
+        },
+      };
+    }
+
+    it("sobe candidato, troca tráfego só após health e devolve a porta ao container canônico", async () => {
+      const ctx = setupBlueGreen();
+      try {
+        await useCase.executeJob(makeJob());
+
+        expect(orchestrator.startCandidateCalls).toBe(1);
+        const candidateConfig = orchestrator.startCandidateConfigs[0].config;
+        const candidatePort = candidateConfig.candidate.hostPort;
+        expect(candidatePort).not.toBe(3200);
+        expect(candidateConfig.candidate.containerName).toBe("korrelo-meu-projeto-proj-1-candidate");
+        expect(orchestrator.startCandidateConfigs[0].action).toEqual(
+          expect.objectContaining({ candidateContainerName: "korrelo-meu-projeto-proj-1-candidate" }),
+        );
+
+        // staging -> candidato -> canônico (+ health final de produção), todos com health antes do switch.
+        expect(healthChecker.ports).toEqual([
+          candidateConfig.staging.hostPort,
+          candidatePort,
+          3200,
+          3200,
+        ]);
+        expect(ctx.provisioner.calls).toEqual([
+          {
+            domains: ["mesatta.lab", "alias.mesatta.lab"],
+            fromPort: 3200,
+            toPort: candidatePort,
+          },
+          {
+            domains: ["mesatta.lab", "alias.mesatta.lab"],
+            fromPort: candidatePort,
+            toPort: 3200,
+          },
+        ]);
+        expect(orchestrator.stopContainerCalls).toEqual(["korrelo-meu-projeto-proj-1"]);
+        expect(orchestrator.removeContainerCalls).toEqual(["korrelo-meu-projeto-proj-1"]);
+        expect(orchestrator.promoteCalls).toBe(1);
+        expect(orchestrator.removeCandidateCalls).toBe(1);
+        expect(orchestrator.rollbackCalls).toHaveLength(0);
+        expect(projectRepository.project?.lastDeployStatus).toBe("succeeded");
+        // O preflight de promoção precisa reservar a coexistência (antigo + candidato).
+        const promoteWait = ctx.spy.mock.calls
+          .map((call) => call[0] as any)
+          .filter(
+            (options) =>
+              options?.phase === "staging" &&
+              options.requiredMemoryMb === 0 &&
+              options.stagingReservationMb === options.productionLimitMb,
+          );
+        expect(promoteWait).toHaveLength(1);
+        expect(promoteWait[0].stagingReservationMb).toBeGreaterThan(0);
+      } finally {
+        ctx.cleanup();
+      }
+    });
+
+    it("candidato reprovado no health não troca tráfego e remove só o candidato", async () => {
+      const ctx = setupBlueGreen();
+      try {
+        healthChecker.results = [true, false];
+        await expect(useCase.executeJob(makeJob())).rejects.toThrow(
+          /Candidato de produção reprovado antes de alterar o tráfego/,
+        );
+
+        expect(ctx.provisioner.calls).toHaveLength(0);
+        expect(orchestrator.stopContainerCalls).toHaveLength(0);
+        expect(orchestrator.removeContainerCalls).toHaveLength(0);
+        expect(orchestrator.promoteCalls).toBe(0);
+        expect(orchestrator.removeCandidateCalls).toBe(1);
+        expect(orchestrator.rollbackCalls).toHaveLength(0);
+        expect(projectRepository.project?.lastDeployStatus).toBe("failed");
+        expect(projectRepository.project?.currentImage).toBe("korrelo-x:commit-antiga");
+      } finally {
+        ctx.cleanup();
+      }
+    });
+
+    it("falha após a troca de tráfego devolve nginx à versão anterior e restaura a imagem antiga", async () => {
+      const ctx = setupBlueGreen();
+      try {
+        healthChecker.results = [true, true, false, true];
+        await expect(useCase.executeJob(makeJob())).rejects.toThrow(/Rollback de tráfego executado/);
+
+        expect(ctx.provisioner.calls).toHaveLength(2);
+        expect(ctx.provisioner.calls[0].fromPort).toBe(3200);
+        expect(ctx.provisioner.calls[0].toPort).not.toBe(3200);
+        expect(ctx.provisioner.calls[1].fromPort).toBe(ctx.provisioner.calls[0].toPort);
+        expect(ctx.provisioner.calls[1].toPort).toBe(3200);
+
+        expect(orchestrator.rollbackCalls).toHaveLength(1);
+        expect(orchestrator.rollbackCalls[0].previousImage).toBe("korrelo-x:commit-antiga");
+        expect(orchestrator.removeCandidateCalls).toBe(1);
+        // O container canônico que falhou é removido antes de restaurar a imagem anterior.
+        expect(orchestrator.removeContainerCalls).toEqual([
+          "korrelo-meu-projeto-proj-1",
+          "korrelo-meu-projeto-proj-1",
+        ]);
+        expect(projectRepository.project?.lastDeployStatus).toBe("rolled-back");
+        expect(projectRepository.project?.currentImage).toBe("korrelo-x:commit-antiga");
+      } finally {
+        ctx.cleanup();
+      }
+    });
+
+    it("falha ao parar o container antigo após o switch volta o tráfego sem recriar versão", async () => {
+      const ctx = setupBlueGreen();
+      try {
+        orchestrator.failStopContainer = true;
+        await expect(useCase.executeJob(makeJob())).rejects.toThrow(/Rollback de tráfego executado/);
+
+        expect(orchestrator.rollbackCalls).toHaveLength(0);
+        expect(orchestrator.removeCandidateCalls).toBe(1);
+        expect(ctx.provisioner.calls).toHaveLength(2);
+        expect(ctx.provisioner.calls[1].toPort).toBe(3200);
+        // O antigo não foi removido; ele mesmo voltou a atender após o switch de volta.
+        expect(orchestrator.removeContainerCalls).toHaveLength(0);
+        expect(projectRepository.project?.lastDeployStatus).toBe("rolled-back");
+      } finally {
+        ctx.cleanup();
+      }
+    });
+
+    it("falha após o switch e rollback também falha deixa estado indeterminado", async () => {
+      const ctx = setupBlueGreen();
+      try {
+        healthChecker.results = [true, true, false];
+        orchestrator.failRollback = true;
+        await expect(useCase.executeJob(makeJob())).rejects.toThrow(/rollback de tráfego NÃO foi confirmado/);
+
+        expect(orchestrator.rollbackCalls).toHaveLength(1);
+        expect(ctx.provisioner.calls).toHaveLength(1);
+        expect(projectRepository.project?.lastDeployStatus).toBe("indeterminate");
+      } finally {
+        ctx.cleanup();
+      }
+    });
+
+    it("preflight de coexistência insegura bloqueia antes de iniciar candidato ou tocar o tráfego", async () => {
+      const ctx = setupBlueGreen();
+      try {
+        ctx.spy.mockImplementation(async (options: any) => {
+          if (
+            options?.phase === "staging" &&
+            options.requiredMemoryMb === 0 &&
+            options.stagingReservationMb === options.productionLimitMb &&
+            options.stagingReservationMb > 0
+          ) {
+            return {
+              safe: false,
+              reason: "host sem memória livre para coexistência",
+              waitedSec: 1,
+              attempts: 2,
+            };
+          }
+          return { safe: true, reason: null, waitedSec: 0, attempts: 1 };
+        });
+        await expect(useCase.executeJob(makeJob())).rejects.toThrow(/não tem memória segura para a coexistência/);
+
+        expect(orchestrator.startCandidateCalls).toBe(0);
+        expect(ctx.provisioner.calls).toHaveLength(0);
+        expect(orchestrator.promoteCalls).toBe(0);
+        expect(orchestrator.stopContainerCalls).toHaveLength(0);
+        expect(orchestrator.rollbackCalls).toHaveLength(0);
+        expect(projectRepository.project?.lastDeployStatus).toBe("failed");
+      } finally {
+        ctx.cleanup();
+      }
+    });
   });
 });

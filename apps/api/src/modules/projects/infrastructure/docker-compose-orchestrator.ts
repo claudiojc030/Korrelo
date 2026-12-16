@@ -5,6 +5,7 @@ import { apiError } from "../../../infrastructure/api-error";
 import type {
   BuildArtifactPruneOutcome,
   BuildArtifactPruneResult,
+  CandidateAction,
   ContainerOrchestrator,
   DeployConfig,
   ProductionAction,
@@ -528,6 +529,124 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
       const message = error instanceof Error ? error.message : String(error);
       throw new InternalServerErrorException(
         apiError("ROLLBACK_FAILED", `Falha ao voltar pra imagem anterior: ${message}\n${execOutputOf(error)}`),
+      );
+    }
+  }
+
+  /**
+   * Blue-green: sobe o candidato de PRODUÇÃO numa porta local alternativa,
+   * sem tocar no container `app` que está atendendo.
+   */
+  async startCandidate(config: DeployConfig, action?: CandidateAction): Promise<string> {
+    if (!config.candidate) {
+      throw new InternalServerErrorException(
+        apiError("CANDIDATE_NOT_CONFIGURED", "Slot candidato de produção não configurado neste deploy."),
+      );
+    }
+    if (
+      !action?.deployJobId ||
+      !action.projectId ||
+      action.candidateContainerName !== config.candidate.containerName
+    ) {
+      throw new InternalServerErrorException(
+        apiError(
+          "CANDIDATE_ACTION_UNGUARDED",
+          "Operação de candidato recusada: contexto de deploy/job inválido.",
+        ),
+      );
+    }
+    const imageTag = this.requireImageTag(config, "candidato");
+    await this.ensureSharedNetwork();
+    try {
+      const { stdout, stderr } = await execFile(
+        "docker",
+        [
+          "compose",
+          ...this.composeFileArgs(config),
+          "up",
+          "-d",
+          "--no-build",
+          "--no-deps",
+          "app_candidate",
+        ],
+        {
+          cwd: config.projectPath,
+          timeout: PROMOTE_TIMEOUT_MS,
+          env: this.composeEnvironment(imageTag),
+        },
+      );
+      return combineOutput(stdout, stderr);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new InternalServerErrorException(
+        apiError(
+          "CANDIDATE_START_FAILED",
+          `Falha ao subir o candidato de produção: ${message}\n${execOutputOf(error)}`,
+        ),
+      );
+    }
+  }
+
+  /** Remove o container candidato (idempotente). */
+  async removeCandidate(config: DeployConfig): Promise<void> {
+    if (!config.candidate) return;
+    try {
+      await execFile("docker", ["rm", "-f", config.candidate.containerName], {
+        timeout: REMOVE_STAGING_TIMEOUT_MS,
+      });
+    } catch (error) {
+      const message = `${error instanceof Error ? error.message : String(error)}\n${execOutputOf(error)}`;
+      if (/No such container/i.test(message)) return;
+      throw new InternalServerErrorException(
+        apiError("CANDIDATE_REMOVE_FAILED", `Falha ao remover candidato: ${message}`),
+      );
+    }
+  }
+
+  async renameContainer(from: string, to: string): Promise<void> {
+    try {
+      await execFile("docker", ["rename", from, to], { timeout: REMOVE_STAGING_TIMEOUT_MS });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new InternalServerErrorException(
+        apiError(
+          "CONTAINER_RENAME_FAILED",
+          `Falha ao renomear container ${from} -> ${to}: ${message}\n${execOutputOf(error)}`,
+        ),
+      );
+    }
+  }
+
+  async stopContainer(name: string): Promise<void> {
+    try {
+      await execFile("docker", ["stop", "-t", "10", name], { timeout: 30_000 });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new InternalServerErrorException(
+        apiError("CONTAINER_STOP_FAILED", `Falha ao parar container ${name}: ${message}\n${execOutputOf(error)}`),
+      );
+    }
+  }
+
+  async startContainer(name: string): Promise<void> {
+    try {
+      await execFile("docker", ["start", name], { timeout: 30_000 });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new InternalServerErrorException(
+        apiError("CONTAINER_START_FAILED", `Falha ao iniciar container ${name}: ${message}\n${execOutputOf(error)}`),
+      );
+    }
+  }
+
+  async removeContainer(name: string): Promise<void> {
+    try {
+      await execFile("docker", ["rm", "-f", name], { timeout: REMOVE_STAGING_TIMEOUT_MS });
+    } catch (error) {
+      const message = `${error instanceof Error ? error.message : String(error)}\n${execOutputOf(error)}`;
+      if (/No such container/i.test(message)) return;
+      throw new InternalServerErrorException(
+        apiError("CONTAINER_REMOVE_FAILED", `Falha ao remover container ${name}: ${message}`),
       );
     }
   }

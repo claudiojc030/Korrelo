@@ -168,22 +168,23 @@ Node **576 MB** e `--max-semi-space-size=2 --v8-pool-size=1`, exigindo
 `KORRELO_BUILD_LOW_MEMORY=1` força o modo; `=0` desabilita o fallback e mantém
 o bloqueio/recomendação padrão. Perfis explícitos continuam intocados.
 
-O Korrelo passa `KORRELO_BUILD_LOW_MEMORY=1` e `KORRELO_BUILD_NODE_OPTIONS` via
-`build.args` do compose e `ARG/ENV` no Dockerfile gerado. O projeto precisa
+O Korrelo passa KORRELO_BUILD_LOW_MEMORY=1 e KORRELO_BUILD_NODE_OPTIONS via
+uild.args do compose e ARG/ENV no Dockerfile gerado. O projeto precisa
 honrar essa variável (contrato opt-in); o patch Mesatta correspondente está
 preparado separadamente para aprovação em
-`korrelo-preservation/mesatta-low-memory-proposal-20261216` e ainda **não foi
-aplicado** ao repositório Mesatta. Evidência completa, técnicas testadas e a
-limitação de typecheck (que não cabe no builder de 1024 MB) estão em
-`docs/ops/build-low-memory.md`.
+korrelo-preservation/mesatta-low-memory-proposal-20261216 e ainda **não foi
+aplicado** ao repositório Mesatta. O build de baixa memória preserva lint e
+typecheck completo em camadas (scripts/typecheck-lowmem.mjs), incluindo
+.next/types; técnicas e evidências estão em docs/ops/build-low-memory.md.
 
 Validação completa no laboratório descartável 1 vCPU / 4 GB / 2 GB swap com
-serviços protegidos vivos: build frio do Mesatta real com o patch passou em
-286,8 s (anon pico 732 MB), staging e promoção passaram; build seguinte com
-cache quente passou em 269,2 s (anon pico 760 MB), sem OOM nem cancelamento do
-watchdog; numa falha intencional de saúde em produção o rollback restaurou a
-imagem anterior. Serviços protegidos ficaram 100% 2xx durante as janelas de
-build. Logs e métricas detalhadas em `docs/ops/build-low-memory.md`.
+serviços protegidos vivos: build frio do Mesatta real com o patch passou
+(typecheck em camadas exit=0; anon máximo 878 MB), promoção blue-green sem
+nenhum probe não-2xx; build quente com o script definitivo passou em 502,8 s
+(anon máximo 810 MB, swap 0, sem OOM/cancelamento); falha antes do switch
+manteve a produção intacta; falha depois do switch fez rollback de tráfego com
+0 probes não-2xx. A promoção/rollback sem downtime está documentada em
+docs/ops/zero-downtime-deploy.md.
 
 ## Limitações e pontos de atenção
 

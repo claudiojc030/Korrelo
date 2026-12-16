@@ -104,6 +104,82 @@ export class NginxCertbotDomainProvisioner implements DomainProvisioner {
     await execFile("sudo", ["systemctl", "reload", "nginx"], { timeout: 15_000 });
   }
 
+  /**
+   * Blue-green: aponta o site do projeto para outra porta local sem parar o
+   * servidor antigo. O arquivo do site (inclusive o bloco 443 criado pelo
+   * certbot) é preservado; só as linhas `proxy_pass` da porta antiga mudam.
+   *
+   * A escrita é atômica (tmp + rename no mesmo diretório). Se o nginx recusar
+   * o reload, o conteúdo anterior é restaurado e o reload antigo é tentado de
+   * novo antes de propagar o erro.
+   */
+  async switchPort(domains: string[], fromPort: number, toPort: number): Promise<void> {
+    if (!domains[0]) {
+      throw new InternalServerErrorException(
+        apiError("NGINX_DOMAIN_MISSING", "Troca de tráfego exige um domínio principal configurado."),
+      );
+    }
+    if (!Number.isInteger(fromPort) || !Number.isInteger(toPort) || fromPort <= 0 || toPort <= 0) {
+      throw new InternalServerErrorException(
+        apiError("NGINX_PORT_INVALID", "Portas inválidas para troca de tráfego do nginx."),
+      );
+    }
+    if (fromPort === toPort) return;
+    const filePath = siteFilePath(domains[0]);
+    let original: string;
+    try {
+      original = await fs.readFile(filePath, "utf-8");
+    } catch (error) {
+      throw new InternalServerErrorException(
+        apiError(
+          "NGINX_SITE_MISSING",
+          `Site do nginx não encontrado para "${domains[0]}" (${error instanceof Error ? error.message : String(error)}).`,
+        ),
+      );
+    }
+    const fromLiteral = `proxy_pass http://127.0.0.1:${fromPort};`;
+    const toLiteral = `proxy_pass http://127.0.0.1:${toPort};`;
+    if (!original.includes(fromLiteral)) {
+      throw new InternalServerErrorException(
+        apiError(
+          "NGINX_PROXY_TARGET_MISMATCH",
+          `Site do nginx de "${domains[0]}" não está apontando para 127.0.0.1:${fromPort}; troca de tráfego recusada.`,
+        ),
+      );
+    }
+    const updated = original.split(fromLiteral).join(toLiteral);
+    const tempPath = `${filePath}.korrelo-switch-${process.pid}.tmp`;
+    const writeAtomic = async (content: string): Promise<void> => {
+      await fs.writeFile(tempPath, content, "utf-8");
+      await fs.rename(tempPath, filePath);
+    };
+    try {
+      await writeAtomic(updated);
+    } catch (error) {
+      await fs.rm(tempPath, { force: true }).catch(() => undefined);
+      throw new InternalServerErrorException(
+        apiError(
+          "NGINX_SWITCH_WRITE_FAILED",
+          `Não foi possível atualizar o site do nginx de "${domains[0]}": ${error instanceof Error ? error.message : String(error)}.`,
+        ),
+      );
+    }
+    try {
+      await execFile("sudo", ["systemctl", "reload", "nginx"], { timeout: 15_000 });
+    } catch (error) {
+      await writeAtomic(original).catch(() => undefined);
+      await this.reloadNginxIgnoringErrors();
+      throw new InternalServerErrorException(
+        apiError(
+          "NGINX_RELOAD_FAILED",
+          `nginx recusou a troca de porta ${fromPort}->${toPort} de "${domains[0]}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+      );
+    }
+  }
+
   private async removeSiteFile(primaryDomain: string): Promise<void> {
     await fs.rm(siteFilePath(primaryDomain), { force: true });
   }

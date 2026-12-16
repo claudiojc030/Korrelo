@@ -81,6 +81,11 @@ import {
 } from "../domain/staging-config";
 import type { HealthcheckConfig } from "../domain/container-orchestrator";
 import { StagingDeployIntegrationService } from "./staging-deploy-integration.service";
+import { DOMAIN_PROVISIONER, type DomainProvisioner } from "../domain/domain-provisioner";
+import {
+  PROJECT_DOMAIN_ALIAS_REPOSITORY,
+  type ProjectDomainAliasRepository,
+} from "../domain/project-domain-alias.repository";
 import { SequentialDeployRunner } from "./sequential-deploy.runner";
 import { isSequentialBuildEnabledForProject, isSequentialDeployCandidate } from "./sequential-deploy.enablement";
 import {
@@ -137,6 +142,17 @@ class DeployFailure extends Error {
     this.name = "DeployFailure";
   }
 }
+
+type BlueGreenPromotionOutcome =
+  | { ok: true; log: string }
+  | {
+      ok: false;
+      log: string;
+      error: DeployFailure;
+      rollbackAttempted: boolean;
+      rollbackSucceeded: boolean;
+      productionTouched: boolean;
+    };
 
 function sanitizeContainerName(projectId: string, projectName: string): string {
   const slug = projectName.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -232,6 +248,12 @@ export class DeployProjectUseCase {
     @Optional()
     @Inject(BuildResourcePlannerService)
     private readonly buildResourcePlanner?: BuildResourcePlannerService,
+    @Optional()
+    @Inject(DOMAIN_PROVISIONER)
+    private readonly domainProvisioner?: DomainProvisioner,
+    @Optional()
+    @Inject(PROJECT_DOMAIN_ALIAS_REPOSITORY)
+    private readonly domainAliasRepository?: ProjectDomainAliasRepository,
   ) {}
 
   async executeJob(job: DeployJob): Promise<void> {
@@ -281,6 +303,7 @@ export class DeployProjectUseCase {
 
     let deployConfig: DeployConfig | null = null;
     let buildPlan: BuildResourcePlan | null = null;
+    let blueGreenReady = false;
     let promoted = false;
     let rollbackSucceeded = false;
     let stagingRemoved = false;
@@ -432,6 +455,28 @@ export class DeployProjectUseCase {
 
       const runtimeIsolation = resolveProjectRuntimeIsolation(project.id);
 
+      // Blue-green: só faz sentido com troca de tráfego no nginx (domínio
+      // principal), pipeline sequencial + staging, e todas as operações de
+      // slot disponíveis no orquestrador. Sem isso, o caminho atual (recriação
+      // única) permanece inalterado e seguro.
+      const blueGreenRequested =
+        !nonPromoting &&
+        !project.skipStagingTest &&
+        Boolean(stagingIsolation.sequentialAllowed) &&
+        Boolean(project.customDomain) &&
+        typeof this.domainProvisioner?.switchPort === "function" &&
+        typeof this.orchestrator.startCandidate === "function" &&
+        typeof this.orchestrator.removeCandidate === "function" &&
+        typeof this.orchestrator.renameContainer === "function" &&
+        typeof this.orchestrator.stopContainer === "function" &&
+        typeof this.orchestrator.startContainer === "function" &&
+        typeof this.orchestrator.removeContainer === "function" &&
+        isSequentialBuildEnabledForProject(project.id) &&
+        this.sequentialRunner !== null;
+      const candidateHostPort = blueGreenRequested
+        ? await this.portAllocator.allocate(stagingHostPort + 1)
+        : null;
+
       // Dimensionamento automático do build ANTES de gerar/gravar qualquer
       // compose ou tocar em container. Usa histórico real do projeto + host.
       if (this.buildResourcePlanner) {
@@ -547,6 +592,14 @@ export class DeployProjectUseCase {
           hostPort: stagingHostPort,
           memoryLimitMb: plan.stagingLimitMb,
         },
+        ...(blueGreenRequested && candidateHostPort !== null && candidateImage
+          ? {
+              candidate: {
+                containerName: `${containerName}-candidate`,
+                hostPort: candidateHostPort,
+              },
+            }
+          : {}),
         databases: managedContainerDatabases.map((db) => ({
           type: db.type as "postgres" | "redis" | "mongodb",
           serviceName: db.serviceName as string,
@@ -887,17 +940,34 @@ export class DeployProjectUseCase {
           );
         }
         stagingRemoved = true;
-        const promotionWait = await this.resourcePreflight.waitForSafeHost({
-          productionLimitMb: plan.productionLimitMb,
-          productionContainerName: project.containerName,
-          requiredMemoryMb: plan.productionLimitMb,
-          stagingReservationMb: 0,
-          log: (message) => this.deployLogger.log("promote", context, message),
-        });
+        blueGreenReady = blueGreenRequested && Boolean(deployConfig.candidate);
+        const promotionWait = blueGreenReady
+          ? await this.resourcePreflight.waitForSafeHost({
+              // Coexistência: o container atual continua atendendo enquanto o
+              // candidato de produção sobe na porta alternativa. A reserva é o
+              // limite inteiro do candidato (mesmo piso/margem do staging).
+              phase: "staging",
+              productionLimitMb: plan.productionLimitMb,
+              productionContainerName: project.containerName,
+              requiredMemoryMb: 0,
+              stagingReservationMb: plan.productionLimitMb,
+              log: (message) => this.deployLogger.log("promote", context, message),
+            })
+          : await this.resourcePreflight.waitForSafeHost({
+              productionLimitMb: plan.productionLimitMb,
+              productionContainerName: project.containerName,
+              requiredMemoryMb: plan.productionLimitMb,
+              stagingReservationMb: 0,
+              log: (message) => this.deployLogger.log("promote", context, message),
+            });
         if (!promotionWait.safe) {
           throw new DeployFailure(
-            `Build e staging concluídos, mas o host não ficou seguro para a promoção em ${promotionWait.waitedSec}s ` +
-              `(${promotionWait.reason}). A produção não foi tocada; a imagem construída permanece no servidor.`,
+            blueGreenReady
+              ? `Build e staging concluídos, mas o host não tem memória segura para a coexistência ` +
+                `(atual + candidato) em ${promotionWait.waitedSec}s (${promotionWait.reason}). ` +
+                "A produção não foi tocada; a imagem construída permanece no servidor."
+              : `Build e staging concluídos, mas o host não ficou seguro para a promoção em ${promotionWait.waitedSec}s ` +
+                `(${promotionWait.reason}). A produção não foi tocada; a imagem construída permanece no servidor.`,
             false,
           );
         }
@@ -964,32 +1034,71 @@ export class DeployProjectUseCase {
         const beforePromotion = await this.orchestrator.inspectProductionContainer(
           deployConfig.containerName,
         );
+        if (
+          blueGreenReady &&
+          (!previousImage || beforePromotion.kind !== "known" || !beforePromotion.running)
+        ) {
+          blueGreenReady = false;
+          this.deployLogger.warn(
+            "promote",
+            context,
+            "Blue-green desativado neste deploy: não há container anterior em execução comprovado para coexistência/rollback.",
+          );
+        }
 
         await this.setStage(job, "promote", context);
-        // A partir daqui a produção PODE ser alterada mesmo que o comando
-        // retorne erro: nunca assumir que o container ficou intacto.
-        promoted = true;
+        // Blue-green: a partir daqui a troca de tráfego já pode alterar a
+        // produção. O método devolve o resultado e executa o rollback de
+        // tráfego/container antigo quando necessário.
         let promoteLog: string;
-        try {
-          promoteLog = await this.orchestrator.promote(deployConfig, {
-            deployJobId: job.id,
-            projectId: project.id,
-            containerName: deployConfig.containerName,
-            kind: "promote",
-            previousImage,
-          });
-        } catch (error) {
-          const disposition = await this.classifyPromotionFailure(
-            error,
-            beforePromotion,
-            deployConfig,
-            previousImage,
+        if (blueGreenReady && deployConfig.candidate && sequentialImageId && candidateImage) {
+          const domains = await this.resolveProjectDomains(project);
+          const outcome = await this.runBlueGreenPromotion({
             job,
+            project,
+            deployConfig,
+            rollbackConfig,
+            domains,
+            previousImage,
+            sequentialImageId,
             context,
-          );
-          rollbackSucceeded = disposition.rollbackSucceeded;
-          rollbackAttempted = rollbackAttempted || disposition.rollbackAttempted;
-          throw disposition.failure;
+          });
+          if (!outcome.ok) {
+            rollbackAttempted = rollbackAttempted || outcome.rollbackAttempted;
+            rollbackSucceeded = outcome.rollbackSucceeded;
+            promoted = outcome.productionTouched;
+            if (outcome.rollbackAttempted) {
+              await this.deployJobRepository.save(job.withRollback(true, outcome.rollbackSucceeded));
+            }
+            throw outcome.error;
+          }
+          promoted = true;
+          promoteLog = outcome.log;
+        } else {
+          // A partir daqui a produção PODE ser alterada mesmo que o comando
+          // retorne erro: nunca assumir que o container ficou intacto.
+          promoted = true;
+          try {
+            promoteLog = await this.orchestrator.promote(deployConfig, {
+              deployJobId: job.id,
+              projectId: project.id,
+              containerName: deployConfig.containerName,
+              kind: "promote",
+              previousImage,
+            });
+          } catch (error) {
+            const disposition = await this.classifyPromotionFailure(
+              error,
+              beforePromotion,
+              deployConfig,
+              previousImage,
+              job,
+              context,
+            );
+            rollbackSucceeded = disposition.rollbackSucceeded;
+            rollbackAttempted = rollbackAttempted || disposition.rollbackAttempted;
+            throw disposition.failure;
+          }
         }
 
         // Log do promote é bookkeeping: não pode transformar um deploy bom em
@@ -1490,6 +1599,320 @@ export class DeployProjectUseCase {
 
   private healthContractLabel(config: DeployConfig): string {
     return config.healthCheckPath ? ` (HTTP 2xx em ${config.healthCheckPath})` : "";
+  }
+
+  private async resolveProjectDomains(project: Project): Promise<string[]> {
+    const domains: string[] = [];
+    if (project.customDomain) domains.push(project.customDomain);
+    if (this.domainAliasRepository) {
+      try {
+        for (const alias of await this.domainAliasRepository.findByProjectId(project.id)) {
+          if (alias && !domains.includes(alias)) domains.push(alias);
+        }
+      } catch (error) {
+        this.logger.warn(
+          `[deploy] não foi possível ler aliases de domínio do projeto ${project.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    return domains;
+  }
+
+  /**
+   * Promoção blue-green via nginx + slot candidato de produção.
+   *
+   * O container atual continua atendendo o tráfego (hostPort) durante todo o
+   * startup/healthcheck do candidato (candidateHostPort). Só depois do
+   * candidato aprovado o nginx é recarregado para a porta nova. O container
+   * antigo é mantido rodando como standby até o tráfego já estar no candidato;
+   * então o container canônico novo sobe na porta original e, após o
+   * healthcheck, o nginx volta para a porta de produção. Falhas antes da troca
+   * não tocam a produção; falhas depois da troca revertem o tráfego para o
+   * container/imagem anterior (usando o candidato saudável enquanto o antigo é
+   * restaurado, sem downtime público).
+   */
+  private async runBlueGreenPromotion(input: {
+    job: DeployJob;
+    project: Project;
+    deployConfig: DeployConfig;
+    rollbackConfig: DeployConfig;
+    domains: string[];
+    previousImage: string | null;
+    sequentialImageId: string;
+    context: { deployJobId: string; projectId: string; commitSha: string | null };
+  }): Promise<BlueGreenPromotionOutcome> {
+    const { job, project, deployConfig, rollbackConfig, domains, previousImage, sequentialImageId, context } =
+      input;
+    const candidate = deployConfig.candidate;
+    const switchPort = this.domainProvisioner?.switchPort?.bind(this.domainProvisioner);
+    const startCandidate = this.orchestrator.startCandidate?.bind(this.orchestrator);
+    const removeCandidate = this.orchestrator.removeCandidate?.bind(this.orchestrator);
+    const stopContainer = this.orchestrator.stopContainer?.bind(this.orchestrator);
+    const startContainer = this.orchestrator.startContainer?.bind(this.orchestrator);
+    const removeContainer = this.orchestrator.removeContainer?.bind(this.orchestrator);
+    if (
+      !candidate ||
+      !domains[0] ||
+      !switchPort ||
+      !startCandidate ||
+      !removeCandidate ||
+      !stopContainer ||
+      !startContainer ||
+      !removeContainer
+    ) {
+      return {
+        ok: false,
+        log: "",
+        rollbackAttempted: false,
+        rollbackSucceeded: false,
+        productionTouched: false,
+        error: new DeployFailure(
+          "Promoção blue-green indisponível neste host/projeto (domínio/nginx/orquestrador sem suporte à troca de tráfego).",
+          false,
+        ),
+      };
+    }
+
+    const oldContainer = deployConfig.containerName;
+    const logLines: string[] = [];
+    const log = (message: string, fields?: Record<string, unknown>) => {
+      logLines.push(message);
+      this.deployLogger.log("promote", context, `[blue-green] ${message}`, fields);
+    };
+    const logWarn = (message: string, fields?: Record<string, unknown>) => {
+      logLines.push(`WARN: ${message}`);
+      this.deployLogger.warn("promote", context, `[blue-green] ${message}`, fields);
+    };
+    let candidateStarted = false;
+    let oldStopped = false;
+    let oldRemoved = false;
+    let trafficToCandidate = false;
+
+    const cleanupCandidate = async (): Promise<void> => {
+      if (!candidateStarted) return;
+      try {
+        await removeCandidate(deployConfig);
+        candidateStarted = false;
+      } catch (error) {
+        logWarn("falha ao remover candidato", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+
+    try {
+      log("subindo candidato de produção", {
+        candidate: candidate.containerName,
+        candidatePort: candidate.hostPort,
+        domains,
+      });
+      const candidateLog = await startCandidate(deployConfig, {
+        deployJobId: job.id,
+        projectId: project.id,
+        candidateContainerName: candidate.containerName,
+      });
+      candidateStarted = true;
+      if (candidateLog) logLines.push(candidateLog);
+
+      const candidateImageId = await this.orchestrator.containerImageId?.(candidate.containerName);
+      if (!candidateImageId || candidateImageId !== sequentialImageId) {
+        throw new Error(
+          `candidato executa imagem ${candidateImageId ?? "desconhecida"}, diferente da validada no staging (${sequentialImageId})`,
+        );
+      }
+      const candidateHealthy = await this.healthChecker.waitUntilHealthy(
+        candidate.hostPort,
+        this.productionHealthTimeoutMs(deployConfig),
+        this.healthCheckOptions(deployConfig),
+      );
+      if (!candidateHealthy) {
+        throw new Error(
+          `candidato de produção não respondeu${this.healthContractLabel(deployConfig)} em ${this.rollbackTimeoutSeconds(deployConfig)}s`,
+        );
+      }
+      log("candidato aprovado no healthcheck" + this.healthContractLabel(deployConfig), {
+        port: candidate.hostPort,
+      });
+
+      log("trocando tráfego do nginx para o candidato", {
+        fromPort: deployConfig.hostPort,
+        toPort: candidate.hostPort,
+      });
+      await switchPort(domains, deployConfig.hostPort, candidate.hostPort);
+      trafficToCandidate = true;
+
+      // O tráfego já é atendido pelo candidato; libera hostPort e sobe o
+      // container canônico com a imagem nova (mesmo contrato de compose).
+      log("liberando a porta de produção do container anterior", {
+        container: oldContainer,
+        port: deployConfig.hostPort,
+      });
+      await stopContainer(oldContainer);
+      oldStopped = true;
+      await removeContainer(oldContainer);
+      oldRemoved = true;
+      log("subindo container canônico novo", {
+        container: oldContainer,
+        port: deployConfig.hostPort,
+      });
+      const promoteOutput = await this.orchestrator.promote(deployConfig, {
+        deployJobId: job.id,
+        projectId: project.id,
+        containerName: oldContainer,
+        kind: "promote",
+        previousImage,
+      });
+      if (promoteOutput) logLines.push(promoteOutput);
+
+      const verification = await verifyProductionImage({
+        expectedImageId: sequentialImageId,
+        inspect: () => this.orchestrator.containerImageId!(oldContainer),
+        timeoutMs: promotionImageTimeoutMs(),
+        log: (message) => this.deployLogger.warn("promote", context, message),
+      });
+      if (verification.kind !== "correct") {
+        throw new Error(
+          verification.kind === "incorrect"
+            ? `container canônico executa ${verification.imageId.slice(0, 19)}…, diferente da imagem validada`
+            : `não foi possível confirmar a imagem do container canônico: ${verification.reason}`,
+        );
+      }
+      const canonicalHealthy = await this.healthChecker.waitUntilHealthy(
+        deployConfig.hostPort,
+        this.productionHealthTimeoutMs(deployConfig),
+        this.healthCheckOptions(deployConfig),
+      );
+      if (!canonicalHealthy) {
+        throw new Error(
+          `container canônico novo não respondeu${this.healthContractLabel(deployConfig)} em ${this.rollbackTimeoutSeconds(deployConfig)}s`,
+        );
+      }
+      log("container canônico novo aprovado; devolvendo tráfego para a porta de produção", {
+        fromPort: candidate.hostPort,
+        toPort: deployConfig.hostPort,
+      });
+      await switchPort(domains, candidate.hostPort, deployConfig.hostPort);
+
+      // Limpeza best-effort: a produção já está no container canônico novo.
+      await cleanupCandidate();
+      log("promoção blue-green concluída sem downtime", {
+        activeContainer: oldContainer,
+        activePort: deployConfig.hostPort,
+      });
+      return { ok: true, log: logLines.join("\n") };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logWarn("falha na promoção blue-green", { error: message });
+
+      // Falha ANTES da troca de tráfego: produção não foi alterada.
+      if (!trafficToCandidate) {
+        await cleanupCandidate();
+        return {
+          ok: false,
+          log: logLines.join("\n"),
+          rollbackAttempted: false,
+          rollbackSucceeded: false,
+          productionTouched: false,
+          error: new DeployFailure(
+            `Candidato de produção reprovado antes de alterar o tráfego: ${message}. ` +
+              "A versão atual continua atendendo normalmente.",
+            false,
+          ),
+        };
+      }
+
+      // Tráfego já está no candidato novo e é atendido por ele enquanto o
+      // container/imagem anterior é restaurado. Rollback = voltar o nginx para
+      // a versão anterior e remover o candidato.
+      let rollbackSucceeded = false;
+      try {
+        if (!oldRemoved) {
+          // Container anterior ainda existe (rodando ou parado); garante que
+          // ele esteja de pé em hostPort antes de devolver o tráfego.
+          if (oldStopped) {
+            await startContainer(oldContainer);
+            oldStopped = false;
+          }
+          const oldHealthy = await this.healthChecker.waitUntilHealthy(
+            deployConfig.hostPort,
+            this.productionHealthTimeoutMs(deployConfig),
+            this.healthCheckOptions(deployConfig),
+          );
+          if (!oldHealthy) {
+            throw new Error("container anterior não respondeu ao healthcheck após restauração");
+          }
+        } else {
+          // O container anterior já foi removido: remove eventual container
+          // canônico novo parcial e restaura a imagem anterior pelo snapshot
+          // de compose validado.
+          await removeContainer(oldContainer).catch((removeError) => {
+            logWarn("não foi possível remover container novo parcial no rollback", {
+              error: removeError instanceof Error ? removeError.message : String(removeError),
+            });
+          });
+          if (!previousImage) {
+            throw new Error("sem imagem anterior registrada para rollback");
+          }
+          const rollbackOutput = await this.orchestrator.rollback(rollbackConfig, previousImage, {
+            deployJobId: job.id,
+            projectId: project.id,
+            containerName: rollbackConfig.containerName,
+            kind: "rollback",
+            previousImage,
+          });
+          if (rollbackOutput) logLines.push(rollbackOutput);
+          const oldHealthy = await this.healthChecker.waitUntilHealthy(
+            rollbackConfig.hostPort,
+            this.productionHealthTimeoutMs(rollbackConfig),
+            this.healthCheckOptions(rollbackConfig),
+          );
+          if (!oldHealthy) {
+            throw new Error("imagem anterior restaurada, mas não respondeu ao healthcheck");
+          }
+        }
+        await switchPort(domains, candidate.hostPort, deployConfig.hostPort);
+        trafficToCandidate = false;
+        await cleanupCandidate();
+        rollbackSucceeded = true;
+        log("rollback blue-green concluído: tráfego de volta na versão anterior", {
+          activePort: deployConfig.hostPort,
+        });
+      } catch (rollbackError) {
+        logWarn("falha no rollback blue-green", {
+          error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+        });
+      }
+
+      if (rollbackSucceeded) {
+        return {
+          ok: false,
+          log: logLines.join("\n"),
+          rollbackAttempted: true,
+          rollbackSucceeded: true,
+          productionTouched: true,
+          error: new DeployFailure(
+            `Promoção blue-green falhou depois da troca de tráfego (${message}). ` +
+              "Rollback de tráfego executado: a versão anterior está atendendo novamente.",
+            false,
+          ),
+        };
+      }
+      return {
+        ok: false,
+        log: logLines.join("\n"),
+        rollbackAttempted: true,
+        rollbackSucceeded: false,
+        productionTouched: true,
+        error: new DeployFailure(
+          `Promoção blue-green falhou (${message}) e o rollback de tráfego NÃO foi confirmado. ` +
+            "ESTADO INDETERMINADO: valide o serviço antes de novo deploy.",
+          true,
+          true,
+        ),
+      };
+    }
   }
 
   private async rollbackIfPossible(

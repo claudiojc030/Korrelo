@@ -129,34 +129,61 @@ O que fez diferença real:
    typecheck/lint depois do compile, somando memória ao pico. O lint foi
    movido para um passo separado (`next lint`, 453 MB anon) e passa com folga.
 
-### Limitação importante: checagem de tipos (`tsc`) não cabe no builder de 1024 MB
+### Checagem de tipos sem pular validação (typecheck em camadas)
 
-Medições reais de `tsc --noEmit` (TypeScript 5.9.3 do lockfile, 1 vCPU,
-container isolado):
+O build normal (`next build`) continua com typecheck e lint completos. No modo
+de baixa memória o Next não roda essas checagens dentro do processo de compile,
+mas o `scripts/build-lowmem.mjs` executa **lint e typecheck separados**; o
+typecheck não foi removido nem afrouxado.
 
-| Variante | Heap | Resultado |
-|---|---:|---|
-| `tsc` tsconfig completo | 512/640/768/896/1024/1280/1536 MB | heap OOM em todas; em 1536 MB chegou a ~1,58 GB de anon antes do OOM |
-| `tsc` só `src/` (sem testes, scripts, configs, `.next/types`) | 896 / 1024 / 1280 MB | heap OOM em todas; em 1280 MB ficou >1,3 GB de RSS |
-| `tsc` só `src/models` (75 arquivos) | 512 MB | heap OOM |
-| TypeScript 5.5.4 (teste de regressão de versão) | 896 MB | mesmo OOM |
-| `@typescript/native-preview` (`tsgo`) | — | ~1,4 GB em 6 s; morto antes de concluir |
+Abordagens rejeitadas por medição real (TypeScript 5.9.3 do lockfile, 1 vCPU):
 
-O projeto tem ~3.350 arquivos no programa (9xx de aplicação + ~1.970 `.d.ts`
-de dependências, com tipos pesados de Mongoose/Sentry/Next); o typecheck
-completo precisa de mais de 1,5 GB de heap. Isso não cabe em um builder de
-1024 MB e, se o builder fosse aumentado para 1536/2048 MB, o piso do watchdog
-(`builder+256`) passaria de 1792/2304 MB e seria cancelado com os serviços
-comerciais vivos em 4 GB — ou seja, não há configuração segura com o watchdog
-atual para rodar `tsc` dentro do builder no host de 4 GB.
+| Variante | Resultado |
+|---|---|
+| `tsc --noEmit` do tsconfig completo (512–1536 MB heap) | heap OOM em todas; em 1536 MB passou de 1,5 GB de anon |
+| `tsc` só de `src/` (896–1280 MB) | heap OOM em todas |
+| `@typescript/native-preview` (`tsgo` com `GOMEMLIMIT=600MiB`) | exit 137, 249 s, anon máximo 1011 MB, PSI 27,77/23,23 |
+| lotes grandes em um único processo / ordem não topológica | ~19 min ou pico acima do builder |
 
-**Decisão pendente de aprovação:** o patch Mesatta proposto (fora do repositório
-Mesatta, em `korrelo-preservation/mesatta-low-memory-proposal-20261216`)
-mantém o build normal (`next build`) com typecheck/lint completos e, somente
-com `KORRELO_BUILD_LOW_MEMORY=1`, desliga o typecheck embutido do Next e roda
-`next lint` em passo próprio. Antes de aprovar, é preciso decidir onde a
-checagem de tipos será exigida (por exemplo, no fluxo de desenvolvimento/CI do
-projeto) ou aceitar explicitamente essa redução no build de baixa memória.
+A solução adotada é `scripts/typecheck-lowmem.mjs` (Node com
+`--max-old-space-size=768 --max-semi-space-size=2 --v8-pool-size=1`,
+`--expose-gc`):
+
+1. copia os fontes do contexto de build para um shadow temporário (symlink para
+   `node_modules` e `.next/types` copiado);
+2. monta o grafo de importações locais e ordena os componentes fortemente
+   conectados em ordem topológica (dependências primeiro);
+3. compila em lotes (padrão 20 arquivos, ajustável por `MESATTA_TYPECHECK_BATCH`)
+   emitindo `.d.ts` e substituindo no shadow cada fonte já validada pela sua
+   declaração — cada arquivo é typechecked (sintaxe, semântica, opções e
+   globais) exatamente na sua camada;
+4. arquivos com augmentations globais (`declare global/module`, setups de
+   teste) são compilados primeiro e reinjetados em todas as camadas e na
+   verificação final;
+5. ao final valida **todo** o `.next/types` gerado pelo Next (inclusive o
+   `validator.ts` de todas as rotas) contra as declarações emitidas.
+
+Só diagnósticos de portabilidade de emissão de declaração
+(`TS2742/4023/4025/4058/4060/4022/9006`) são ignorados; quando uma declaração
+não pode ser emitida por esse motivo, o arquivo-fonte é mantido no shadow e
+continua sendo validado nas camadas seguintes (2 declarações nesse caso no
+Mesatta). Qualquer erro real de sintaxe, tipo, opção ou global faz o build
+falhar (teste negativo com `TS2322`: ver evidência abaixo).
+
+Medições:
+
+| Medição | Resultado |
+|---|---|
+| protótipo isolado em container 1024 MB (`lote<=20`) | 212 s, anon máximo 763 MB, pico cgroup 825 MB, swap 0, PSI 0,18/0,00, 1360 fontes (incluindo testes) + 472 tipos Next |
+| build frio real no builder 1024 MB / 60% CPU | typecheck `exit=0` em **257,2 s** (48 camadas, 938 fontes + 4 ambientes + 449 tipos Next, 2 portabilidades); builder anon máximo **878 MB**, OOM 0 |
+| build quente final (script definitivo) | typecheck `exit=0` em **252,8 s** (48 camadas, 938 fontes + 4 ambientes + 453 tipos Next, 2 portabilidades); builder anon máximo **810 MB**, OOM 0 |
+| negativo `TS2322` | `exit=1` em 1 s com `TS2322 src/bad.ts:1:14 Type 'string' is not assignable to type 'number'` (container 1024 MB, pico 143 MB) |
+
+No contexto Docker do Mesatta o `.dockerignore` exclui `desktop`, `*.md`,
+configs de teste e `**/*.test.ts(x)` — a mesma visão que o `next build` normal
+tem dentro do Docker. Por isso o build valida 938 fontes de aplicação (mais 4
+arquivos de ambiente e os tipos gerados pelo Next), não os testes excluídos do
+contexto.
 
 ## Patch Mesatta preparado (não aplicado ao repositório Mesatta)
 
@@ -166,7 +193,10 @@ Artefatos em `C:\Users\Trabalho\korrelo-preservation\mesatta-low-memory-proposal
 - `files/next.config.ts` — opções condicionais em `KORRELO_BUILD_LOW_MEMORY=1`;
 - `files/Dockerfile` — `ARG`/`ENV` e escolha `npm run build:lowmem` vs `npm run build`;
 - `files/package.json` + `files/scripts/build-lowmem.mjs` — sequência
-  compile → generate → lint (e limpeza de `.next` antes de começar).
+  compile → generate → lint → typecheck (e limpeza de `.next` antes de começar);
+- `files/scripts/typecheck-lowmem.mjs` — typecheck completo em camadas;
+- `apply-mesatta-lowmem-proposal.py` — aplica os arquivos acima em uma cópia do
+  commit base (valida que `next.config.ts` ainda não está patcheado).
 
 Em builds normais (`KORRELO_BUILD_LOW_MEMORY` ausente/0), o Dockerfile executa
 `npm run build` (`next build`) exatamente como antes, sem pular checagens.
@@ -174,71 +204,138 @@ Em builds normais (`KORRELO_BUILD_LOW_MEMORY` ausente/0), o Dockerfile executa
 ## Validação completa no laboratório
 
 Host descartável WSL2 real: **1 vCPU / 4 GB RAM / 2 GB swap** (`nproc=1`,
-`MemTotal≈3919 MB`, `SwapTotal=2048 MB`). Serviços protegidos vivos durante os
-builds: Mesatta real em produção (`/health/ready`), MongoDB real, Korrelo API
-(com socket Docker) e simulador de ballast equivalente aos demais serviços
-comerciais (~140 MB; total de containers ~0,85–0,95 GB; `MemAvailable` ocioso
-~2,55–2,59 GB). O Korrelo API rodou em rede do host para alcançar as portas
-`127.0.0.1` de staging/produção exatamente como o health checker espera; os
-limites do projeto (produção 1024 MB, staging 1024 MB), watchdog, margens e
-proteções não foram alterados.
+`MemTotal≈3919 MB`, `/swapfile` de 2048 MB). Serviços protegidos vivos durante
+os builds: Mesatta real em produção (`/health/ready` via nginx no domínio
+`mesatta.lab`), MongoDB real, Korrelo API (com socket Docker e sudo shim para
+reload do nginx) e simulador de ballast equivalente aos demais serviços
+comerciais (~140 MB). O Korrelo API rodou em rede do host para alcançar as
+portas `127.0.0.1` de staging/produção/candidato exatamente como o health
+checker espera; os limites do projeto (produção 1024 MB, staging 1024 MB),
+watchdog, margens e proteções não foram alterados em nenhuma etapa.
 
-### Build frio real e promoção (commit `e15f5e43a80c…`)
+O nginx real 1.24 atendia `mesatta.lab` na porta 80 fazendo proxy para
+`127.0.0.1:18080`; cada amostra do monitor fazia probe HTTP real nesse domínio
+(porta 80), além de sim e API.
 
-- Imagem Mesatta real compilada com o plano automático de baixa memória
-  (`builder 1024 MB / 60% CPU / heap Node 576 MB / semi-space 2 MB / v8-pool 1`),
-  `build.args` `KORRELO_BUILD_LOW_MEMORY=1` e `KORRELO_BUILD_NODE_OPTIONS`
-  conferidos no compose do job e no log do builder.
-- **Build frio concluído** no pipeline sequencial em **286,8 s** (sem OOM do
-  builder, sem cancelamento do watchdog). Métricas da janela do build
-  (`logs/run-cold-build-e15f5e43.csv`): pico de anon do builder **732 MB**,
-  pico de file/page-cache 825 MB, cgroup batendo 1024 MB por cache
-  reclamável (não por anon), `MemAvailable` mínimo **1764 MB**, swap usada
-  máxima 19 MB, swap I/O máximo 458 páginas/s, PSI memória máximo
-  `some=9,92 / full=7,70` (picos breves; não houve 6 amostras consecutivas
-  corroboradas pelo host, então o watchdog não cancelou). Serviços protegidos na janela do build: **0 probes não-2xx**
-  (Mesatta máx. 7,3 ms / sim 6,2 ms / API 128,9 ms).
-- A promoção inicial falhou **antes de tocar produção** porque o laboratório
-  ainda não tinha `MONGODB_URI` no ambiente do projeto; após semear o env var
-  no projeto, o mesmo commit reutilizou a imagem já construída
-  (“build será pulado”), passou no staging e **promoveu** para produção. O
-  health de produção passou; o container de teste foi removido. Durante a
-  recriação do container de produção, 14 probes da própria Mesatta ficaram
-  não-2xx (~14 s de startup do Next); sim/API permaneceram 100% 200.
+### Build frio + promoção blue-green (commit `f757797a…`, typecheck em camadas)
 
-### Cache quente + falha de produção + rollback (commit de laboratório `b794d688…`)
+Nota de ambiente: durante essa janela o `/swapfile` de 2 GB ainda estava
+inativo (`SwapTotal=0`); ou seja, o build passou em condição de memória **mais
+restritiva** que o host de 2 GB de swap. As janelas seguintes rodaram com o
+swap de 2048 MB ativo.
 
-- Segundo build no mesmo host/builder, com cache do builder preservado
-  (`--keep-state`) e dependências/layers reutilizados: **269,2 s**. Métricas
-  da janela (`logs/run-warm-rollback-b794d688.csv`): anon máximo **760 MB**,
-  `MemAvailable` mínimo **1720 MB**, swap máxima 33 MB, swap I/O 457 páginas/s,
-  PSI memória breve `some=13,54 / full=11,82` apenas no início do carregamento
-  de contexto (3 amostras corroboradas, abaixo das 6 exigidas; normalizou em
-  seguida). **0 OOM e 0 cancelamentos do watchdog**. Serviços protegidos
-  durante o build: **0 probes não-2xx** (Mesatta máx. 10,2 ms / sim 13,4 ms /
-  API 16,1 ms).
-- O commit de laboratório (fora da proposta Mesatta) faz `/health/ready`
-  responder 503 somente em produção, mantendo 2xx em staging
-  (`KORRELO_DEPLOY_ENV=staging`). O staging passou; a promoção subiu a imagem
-  nova; o health de produção falhou após o timeout configurado (120 s) e o
-  **rollback restaurou automaticamente a imagem anterior
-  `commit-e15f5e43…`**, que voltou a responder 200/healthy. Estado final do
-  projeto: `lastDeployStatus=rolled-back`, `currentImage` =
-  `commit-e15f5e43…`, `previousImage` = baseline `commit-ad14c059…`. Após o
-  rollback, 157 amostras consecutivas ficaram 100% 200 (latências < 10 ms).
-  Durante a falha intencional de produção, sim/API ficaram 100% 200; a
-  Mesatta ficou indisponível por ~126 s + startup até o rollback (comportamento
-  esperado do teste de falha/rollback).
+- **Build frio concluído**: `[build-lowmem] compile exit=0 em 188,4 s`,
+  `generate 21,4 s`, `lint 32,3 s`, `typecheck exit=0 em 257,2 s` (OOM do Node
+  zero; builder OOM/OOM-kill 0). Duração do job: build sequencial
+  **693,9 s** + espera de recursos (load) 49 s; deploy total **846,0 s**
+  incluindo staging/promoção.
+- Métricas da janela (`logs/final-cold-f757797a.csv`, 823 amostras/887 s):
+  builder anon máximo **878 MB**, file/page-cache máximo 829 MB, cgroup
+  corrente batendo 1024 MB de cache reclamável, `MemAvailable` mínimo
+  **1483 MB**, swap 0 MB e swap I/O 0, PSI memória máximo nos samples
+  `some=22,5 / full=12,8` (pico breve durante compile; watchdog não cancelou;
+  telemetria de cgroup indisponível no namespace WSL como antes, usando sinais
+  do host). Serviços protegidos: **0 probes não-2xx** — Mesatta 823/823 200
+  (avg 3,16 ms, p95 6,60 ms, máx 43,8 ms), sim 823/823 (avg 1,13 ms, máx
+  8,5 ms), API 823/823 (avg 2,99 ms, p95 5,80 ms, máx 34,0 ms).
+- **Promoção blue-green real**: candidato subiu em `127.0.0.1:18082` com a
+  imagem `commit-f757797af412-15ed16cf2366`; o container antigo continuou em
+  `18080`; após healthcheck 2xx do candidato o nginx trocou
+  `18080 → 18082` (reload real), o container antigo foi parado/removido, o
+  canônico novo subiu em `18080` e passou no healthcheck; o nginx voltou
+  `18082 → 18080` e o candidato foi removido. `lastDeployStatus=succeeded`,
+  `currentImage=commit-f757797af412…`, `previousImage=commit-e15f5e43a80c…`.
+  O log do job registra `promoção blue-green concluída sem downtime`; os
+  probes públicos de `mesatta.lab` ficaram 100% 200 durante toda a troca.
+
+### Falha antes da troca de tráfego (candidato reprovado, `b794d688…`)
+
+- Imagem antiga de laboratório reutilizada (build pulado) cujo `/health/ready`
+  retorna 503 fora do staging (`KORRELO_DEPLOY_ENV=staging`). Staging passou;
+  o candidato de produção subiu em `18082`, foi reprovado no healthcheck de
+  produção (120 s) e foi removido. `nginx` nunca saiu de `18080`, o container
+  `commit-f757797a…` continuou atendendo, `currentImage` não mudou,
+  `lastDeployStatus=failed` e o erro registrado foi
+  “Candidato de produção reprovado antes de alterar o tráfego… A versão atual
+  continua atendendo normalmente.” (sem rollback de imagem).
+- Métricas (`logs/final-pre-switch-failure-b794d688.csv`, 167 amostras/176 s):
+  Mesatta **167/167 200** (avg 2,74 ms, p95 4,80 ms, máx 10,0 ms), sim
+  167/167 (avg 1,13 ms), API 167/167 (avg 2,67 ms). `MemAvailable` mínimo
+  1868 MB, PSI memória máximo 0,7/0,2.
+
+### Build quente com cache + promoção blue-green (commit `854017e5…`, script final)
+
+- Segunda tentativa com `/swapfile` 2048 MB ativa: o primeiro retry dessa
+  janela foi cancelado corretamente pelo watchdog ao detectar PSI
+  `some=31,25/full=17,18` com `MemAvailable=1424 MB` durante o compile — a
+  proteção funcionou e nenhum container de produção foi tocado (janela
+  arquivada em `logs/final-warm-cancelled-B.csv`, status `failed`,
+  `productionAffected=false`). Com o swap ativo, o retry concluiu com
+  segurança.
+- **Build quente concluído** em **502,8 s** (compile 175,9 s, generate 21,9 s,
+  lint 33,4 s, typecheck 252,8 s; `exit=0` em todos). Métricas da janela
+  (`logs/final-warm-854017e5.csv`, 632 amostras/663 s): builder anon máximo
+  **810 MB**, file máximo 890 MB, pico cgroup 1024 MB, OOM 0; telemetria do
+  runner: `outcome=completed`, `minMemAvailableMb=1550`,
+  `maxMemoryPsiSome=7,27`, `maxMemoryPsiFull=5,61`, `maxSwapActivityPages=0`.
+  Monitor: `MemAvailable` mínimo **1556 MB**, swap usada 0 MB, swap I/O máximo
+  3 páginas/s. Serviços protegidos: **0 probes não-2xx** — Mesatta 632/632 200
+  (avg 3,47 ms, p95 6,70 ms, máx 175,3 ms em um probe durante a troca), sim
+  632/632 (avg 1,12 ms), API 632/632 (avg 2,78 ms, p95 5,70 ms).
+- **Promoção blue-green real**: candidato em `18082` aprovado, nginx
+  `18080 → 18082`, antigo removido, canônico novo `commit-854017e5ba75-ff405e1e22f9`
+  aprovado em `18080`, nginx `18082 → 18080`, candidato removido.
+  `lastDeployStatus=succeeded`; `previousImage=commit-f757797af412…`.
+
+### Rollback depois do switch de tráfego (commit de laboratório `0507c500…`)
+
+Gate somente de laboratório (fora da proposta Mesatta): o primeiro hostname de
+produção (candidato) grava um marcador no volume `uploads-data` e passa no
+health; o container canônico novo, com outro hostname e o mesmo volume, falha
+em `/health/ready` (503) depois que o nginx já foi trocado para o candidato.
+
+- O gate de laboratório (fora da proposta Mesatta) exigiu apenas ajustar a permissão do volume descartável de uploads (o usuário `node` do container precisa escrever o marcador). A imagem C já construída foi reutilizada no retry (build pulado).
+- **Candidato aprovado** (23:16:42, ~17 s), nginx trocado `18080 → 18082`,
+  container antigo removido e canônico novo iniciado. O canônico novo falhou no
+  healthcheck (503 por 120 s); a partir de 23:18:44 o Korrelo executou o
+  rollback: removeu o canônico parcial, restaurou a imagem anterior
+  `commit-854017e5…` pelo compose estável, confirmou o healthcheck e devolveu
+  o nginx `18082 → 18080`; às 23:19:01 o rollback foi concluído e o candidato
+  removido. O deploy inteiro levou **184,3 s** (incluindo os 120 s de timeout
+  do canônico).
+- Estado final: `lastDeployStatus=rolled-back`,
+  `currentImage=commit-854017e5ba75-ff405e1e22f9`,
+  `previousImage=commit-f757797af412…`, container de produção `healthy` em
+  `18080`, nginx em `18080`, nenhum container candidato/staging remanescente.
+- Métricas da janela (`logs/final-post-switch-rollback-0507c500.csv`, 187
+  amostras/197 s): **0 probes não-2xx** em todos os serviços — Mesatta
+  **187/187 200** (avg 3,51 ms, p95 6,60 ms, máx 52,2 ms), sim 187/187
+  (avg 1,05 ms), API 187/187 (avg 2,49 ms, p95 4,90 ms, máx 11,8 ms).
+  `MemAvailable` mínimo 1880 MB, swap usada 0 MB, swap I/O máximo 2 páginas/s,
+  PSI memória máximo 1,2/0,5. O candidato continuou atendendo o domínio público
+  durante todo o timeout do canônico e a restauração da versão anterior.
 
 ### Limites desta validação
 
-- A checagem de tipos (`tsc --noEmit`) continua fora do builder de 1024 MB e
-  depende de aprovação explícita (ver seção acima); o lint roda separado e
-  passou no build.
+- O typecheck em camadas preserva a validação de tipos/lint no build de baixa
+  memória, mas não executa `tsc --noEmit` sobre testes/desktop excluídos do
+  contexto Docker (mesma visão do `next build` normal dentro do Docker). Ele é
+  específico do patch Mesatta (`scripts/typecheck-lowmem.mjs`); o Korrelo
+  continua passando `KORRELO_BUILD_LOW_MEMORY=1` como contrato opt-in.
+- A promoção blue-green exige domínio + nginx + pipeline sequencial + staging
+  e container anterior em execução; sem isso o fluxo legado é usado. Ele
+  compartilha banco/volumes entre versões durante a coexistência — migrações
+  no startup e estado de instância única seguem as premissas documentadas em
+  `docs/ops/zero-downtime-deploy.md`; o rollback de tráfego não desfaz
+  migrações de banco.
 - O watchdog manteve a telemetria de cgroup do builder indisponível dentro do
   container da API no WSL (namespace de PID), usando os sinais do host
   (`MemAvailable`, swap, PSI) como proteção conservadora; nenhum limite foi
-  afrouxado. O laboratório usou um host descartável e não acessou produção.
+  afrouxado (o cancelamento do primeiro retry quente é prova disso). O
+  laboratório usou um host descartável e não acessou produção.
 - Logs preservados em
-  `/home/korrelo_homolog/korrelo-lowmem-validation/logs/` (`run-cold-build-e15f5e43.csv`,
-  `run-promotion-e15f5e43.csv`, `run-warm-rollback-b794d688.csv`).
+  `/home/korrelo_homolog/korrelo-lowmem-validation/logs/` e cópia em
+  `C:\Users\Trabalho\korrelo-preservation\mesatta-low-memory-proposal-20261216\validation`:
+  `final-cold-f757797a.csv`, `final-pre-switch-failure-b794d688.csv`,
+  `final-warm-cancelled-B.csv`, `final-warm-854017e5.csv`, janela de rollback
+  e respectivos `*-summary.txt`.

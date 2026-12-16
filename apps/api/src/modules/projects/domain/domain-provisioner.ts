@@ -21,4 +21,9 @@ export interface DomainProvisioner {
   // certificado sem rota nenhuma pra ele é inofensivo, só fica sem uso até a
   // próxima renovação natural.
   updateServerNames(domains: string[]): Promise<void>;
+
+  // Troca, de forma atômica e com rollback do arquivo, o destino
+  // `proxy_pass http://127.0.0.1:<porta>` de todos os blocos do site do
+  // projeto e recarrega o nginx (promoção blue-green sem downtime).
+  switchPort?(domains: string[], fromPort: number, toPort: number): Promise<void>;
 }
