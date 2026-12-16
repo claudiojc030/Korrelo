@@ -31,7 +31,10 @@ export type BuildPlanSource =
   | "measured-build"
   | "failure-lower-bound"
   | "framework-fallback"
-  | "auto-minimum";
+  | "auto-minimum"
+  | "low-memory-fallback";
+
+export type BuildPlanOptimization = "standard" | "low-memory";
 
 export type BuildDiagnosisCode =
   | "ok"
@@ -39,7 +42,8 @@ export type BuildDiagnosisCode =
   | "host_memory_insufficient"
   | "host_cpu_insufficient"
   | "host_disk_insufficient"
-  | "measurement_unavailable";
+  | "measurement_unavailable"
+  | "low_memory_build";
 
 export interface BuildObservation {
   source: "deploy-telemetry" | "lab-profile";
@@ -137,6 +141,12 @@ export interface BuildResourcePlan {
   profileName: BuildProfileName;
   legacyOverride: boolean;
   auto: boolean;
+  optimization: BuildPlanOptimization;
+  lowMemory: boolean;
+  /** Heap explícito do Node no build de baixa memória; null no modo padrão. */
+  nodeHeapMb: number | null;
+  /** NODE_OPTIONS do build de baixa memória; null no modo padrão. */
+  nodeOptions: string | null;
   memoryMb: number;
   cpuPercent: number;
   maxParallelism: number;
@@ -182,6 +192,50 @@ export const FRAMEWORK_MIN_CPU_CORES: Record<string, number> = {
   "Next.js": 2,
 };
 export const DEFAULT_MIN_CPU_CORES = 1;
+
+/**
+ * Build de baixa memória (Next.js): quando o perfil padrão não cabe no host,
+ * o Korrelo tenta um plano econômico com menor heap/limite e opções de
+ * compilação serial. Valores derivados do laboratório real de 1 vCPU / 4 GB
+ * em docs/ops/build-low-memory.md.
+ */
+export const FRAMEWORK_LOW_MEMORY_BUILD_MEMORY_MB: Record<string, number> = {
+  "Next.js": 1_024,
+};
+export const FRAMEWORK_LOW_MEMORY_NODE_HEAP_MB: Record<string, number> = {
+  "Next.js": 576,
+};
+export const LOW_MEMORY_MIN_CPU_CORES = 1;
+
+export function lowMemorySupportedForStack(stack: BuildPlanProject["stack"]): boolean {
+  return Boolean(stack.framework && stack.framework in FRAMEWORK_LOW_MEMORY_BUILD_MEMORY_MB);
+}
+
+export function frameworkLowMemoryMemoryMb(
+  stack: BuildPlanProject["stack"],
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const override = envPositiveInt(env, "KORRELO_AUTO_BUILD_LOW_MEMORY_MB", 0);
+  if (override > 0) return override;
+  const byFramework = stack.framework ? FRAMEWORK_LOW_MEMORY_BUILD_MEMORY_MB[stack.framework] : undefined;
+  return byFramework ?? AUTO_BUILD_MIN_MEMORY_MB;
+}
+
+export function frameworkLowMemoryNodeHeapMb(
+  stack: BuildPlanProject["stack"],
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const override = envPositiveInt(env, "KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB", 0);
+  if (override > 0) return override;
+  const byFramework = stack.framework ? FRAMEWORK_LOW_MEMORY_NODE_HEAP_MB[stack.framework] : undefined;
+  return byFramework ?? 512;
+}
+
+export function lowMemoryNodeOptions(heapMb: number, env: NodeJS.ProcessEnv = process.env): string {
+  const semiSpaceMb = envPositiveInt(env, "KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB", 2);
+  const v8PoolSize = envPositiveInt(env, "KORRELO_AUTO_BUILD_V8_POOL_SIZE", 1);
+  return `--max-old-space-size=${heapMb} --max-semi-space-size=${semiSpaceMb} --v8-pool-size=${v8PoolSize}`;
+}
 
 function truthy(value: string | undefined): boolean {
   const normalized = (value ?? "").trim().toLowerCase();
@@ -377,11 +431,24 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
   let mode: BuildPlanMode;
   let profileName: BuildProfileName;
   let legacyOverride = false;
+  let optimization: BuildPlanOptimization = "standard";
+  let lowMemory = false;
+  let nodeHeapMb: number | null = null;
+  let nodeOptions: string | null = null;
   let memoryMb: number;
   let cpuPercent: number;
   let source: BuildPlanSource;
   let reason: string;
   const evidence: string[] = [...summary.evidence];
+  const available = input.host.memAvailableMb;
+  const availableForRequirement =
+    typeof available === "number" && Number.isFinite(available) ? Math.max(0, Math.round(available)) : null;
+  let diskInsufficient = false;
+  let diskShortfall = 0;
+  if (typeof input.requiredDiskMb === "number" && input.requiredDiskMb > 0 && typeof input.host.diskFreeMb === "number") {
+    diskInsufficient = input.host.diskFreeMb < input.requiredDiskMb;
+    diskShortfall = Math.max(0, Math.round(input.requiredDiskMb - input.host.diskFreeMb));
+  }
 
   if (explicit) {
     const profile = resolveBuildProfile(env);
@@ -450,7 +517,71 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
     if (forceAuto && (hasProfileEnv || hasLegacyMemoryEnv)) {
       evidence.push("KORRELO_BUILD_AUTO=1 forçou o modo automático sobre variáveis legadas");
     }
-    evidence.push(`plano automático: builder ${memoryMb} MB / ${cpuPercent}% CPU (${source})`);
+
+    // O plano padrão pode não caber no host (RAM, CPU mínima ou disco). Antes
+    // de bloquear, tenta o plano de baixa memória apenas para stacks com
+    // evidência de laboratório; se ele também não couber, o bloqueio usa o
+    // requisito do plano escolhido.
+    const standardRequirement = hostRequirement({
+      env,
+      memoryMb,
+      project: input.project,
+      stagingReservationMb,
+    });
+    const standardMemoryInsufficient =
+      availableForRequirement !== null &&
+      availableForRequirement < standardRequirement.requiredHostMemoryMb;
+    const standardCpuInsufficient = cpuCount < minCpuCores;
+    const lowMemoryFlag = (env.KORRELO_BUILD_LOW_MEMORY ?? "").trim().toLowerCase();
+    const lowMemoryDisabled = lowMemoryFlag === "0" || lowMemoryFlag === "false" || lowMemoryFlag === "no";
+    const lowMemoryRequested = truthy(env.KORRELO_BUILD_LOW_MEMORY);
+    const lowMemorySupported = lowMemorySupportedForStack(input.project.stack);
+    // Disco não é resolvido pelo modo de baixa memória: nesse caso mantém o
+    // diagnóstico/plano padrão para não sugerir um modo que não corrige a causa.
+    if (
+      !lowMemoryDisabled &&
+      (lowMemoryRequested || standardMemoryInsufficient || standardCpuInsufficient) &&
+      !diskInsufficient &&
+      lowMemorySupported
+    ) {
+      lowMemory = true;
+      optimization = "low-memory";
+      memoryMb = Math.min(
+        maxAutoMemoryMb,
+        Math.max(AUTO_BUILD_MIN_MEMORY_MB, frameworkLowMemoryMemoryMb(input.project.stack, env)),
+      );
+      nodeHeapMb = Math.min(
+        memoryMb,
+        Math.max(128, frameworkLowMemoryNodeHeapMb(input.project.stack, env)),
+      );
+      nodeOptions = lowMemoryNodeOptions(nodeHeapMb, env);
+      source = "low-memory-fallback";
+      const blockedReasons = [
+        standardMemoryInsufficient
+          ? `RAM ${availableForRequirement ?? "?"} MB < ${standardRequirement.requiredHostMemoryMb} MB`
+          : null,
+        standardCpuInsufficient ? `CPU ${cpuCount} < ${minCpuCores}` : null,
+        diskInsufficient ? `disco faltam ${diskShortfall} MB` : null,
+      ].filter((item): item is string => Boolean(item));
+      reason =
+        `plano padrão não cabe no host (${blockedReasons.join("; ") || "forçado"}); ` +
+        `usando build de baixa memória para ${input.project.stack.framework}: ${memoryMb} MB builder, heap Node ${nodeHeapMb} MB`;
+      evidence.push(
+        lowMemoryRequested
+          ? "KORRELO_BUILD_LOW_MEMORY forçou o plano de baixa memória"
+          : "plano padrão não cabe no host; fallback automático de baixa memória disponível",
+      );
+      evidence.push(
+        `plano de baixa memória: builder ${memoryMb} MB / ${cpuPercent}% CPU / heap Node ${nodeHeapMb} MB / NODE_OPTIONS=${nodeOptions}`,
+      );
+    } else {
+      evidence.push(`plano automático: builder ${memoryMb} MB / ${cpuPercent}% CPU (${source})`);
+      if (lowMemoryRequested && !lowMemorySupported) {
+        evidence.push(
+          `KORRELO_BUILD_LOW_MEMORY=1 ignorado: framework ${input.project.stack.framework ?? "desconhecido"} sem plano de baixa memória validado`,
+        );
+      }
+    }
   }
 
   const requirement = hostRequirement({
@@ -459,9 +590,6 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
     project: input.project,
     stagingReservationMb,
   });
-  const available = input.host.memAvailableMb;
-  const availableForRequirement =
-    typeof available === "number" && Number.isFinite(available) ? Math.max(0, Math.round(available)) : null;
   const shortfallMemoryMb =
     availableForRequirement === null
       ? 0
@@ -478,14 +606,8 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
         ? "medium"
         : "none";
 
-  let diskInsufficient = false;
-  let diskShortfall = 0;
-  if (typeof input.requiredDiskMb === "number" && input.requiredDiskMb > 0 && typeof input.host.diskFreeMb === "number") {
-    diskInsufficient = input.host.diskFreeMb < input.requiredDiskMb;
-    diskShortfall = Math.max(0, Math.round(input.requiredDiskMb - input.host.diskFreeMb));
-  }
-
-  const cpuInsufficient = mode === "auto" && cpuCount < minCpuCores;
+  const effectiveMinCpuCores = lowMemory ? LOW_MEMORY_MIN_CPU_CORES : minCpuCores;
+  const cpuInsufficient = mode === "auto" && cpuCount < effectiveMinCpuCores;
   const memoryInsufficient =
     mode === "auto" &&
     availableForRequirement !== null &&
@@ -544,7 +666,7 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
       const parts: string[] = [];
       if (memoryInsufficient) {
         parts.push(
-          `RAM: o build precisa de ${requirement.requiredHostMemoryMb} MB livres no host ` +
+          `RAM: o build${lowMemory ? " de baixa memória" : ""} precisa de ${requirement.requiredHostMemoryMb} MB livres no host ` +
             `(builder ${memoryMb} MB + ${requirement.auxMb} MB auxiliares + margem de 256 MB` +
             `${stagingReservationMb > 0 ? ` + staging ${stagingReservationMb} MB` : ""}); ` +
             `há ${availableForRequirement ?? "?"} MB livres e o consumo atual é ` +
@@ -554,7 +676,7 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
         );
       }
       if (cpuInsufficient) {
-        parts.push(`CPU: ${input.project.stack.framework ?? "esta stack"} pede pelo menos ${minCpuCores} vCPU; host tem ${cpuCount}.`);
+        parts.push(`CPU: ${input.project.stack.framework ?? "esta stack"} pede pelo menos ${effectiveMinCpuCores} vCPU; host tem ${cpuCount}.`);
       }
       if (diskInsufficient) {
         parts.push(`Disco: faltam ${diskShortfall} MB para o build seguro (${input.requiredDiskMb} MB exigidos).`);
@@ -572,11 +694,24 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
         summary: parts.join(" "),
         minimumTotalRamMb,
         recommendedVpsRamGb,
-        minimumCpuCores: cpuInsufficient ? minCpuCores : null,
+        minimumCpuCores: cpuInsufficient ? effectiveMinCpuCores : null,
         evidence: [
           ...evidence,
           `MemAvailable exigido: ${requirement.requiredHostMemoryMb} MB; disponível: ${availableForRequirement ?? "não medido"} MB`,
         ],
+      };
+    }
+
+    if (lowMemory) {
+      return {
+        kind: "none",
+        summary:
+          `Modo de baixa memória ativo: builder ${memoryMb} MB, heap Node ${nodeHeapMb} MB, compilação serial ` +
+          `(host exige ${requirement.requiredHostMemoryMb} MB livres e há ${availableForRequirement ?? "?"} MB).`,
+        minimumTotalRamMb: null,
+        recommendedVpsRamGb: null,
+        minimumCpuCores: null,
+        evidence,
       };
     }
 
@@ -611,9 +746,11 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
           ? "host_cpu_insufficient"
           : diskInsufficient
             ? "host_disk_insufficient"
-            : summary.successfulPeakMb === null && summary.failureLowerBoundMb === null
-              ? "measurement_unavailable"
-              : "ok";
+            : lowMemory
+              ? "low_memory_build"
+              : summary.successfulPeakMb === null && summary.failureLowerBoundMb === null
+                ? "measurement_unavailable"
+                : "ok";
 
   const summaryText = (() => {
     if (mode !== "auto") {
@@ -626,6 +763,13 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
       return (
         `Deploy bloqueado preventivamente: ${recommendation.summary} ` +
         "Nenhum container ou produção foi tocado."
+      ).trim();
+    }
+    if (lowMemory) {
+      return (
+        `Build automático de baixa memória ${memoryMb} MB / ${cpuPercent}% CPU, heap Node ${nodeHeapMb} MB, ` +
+        `compilação serial (${source}); host exige ${requirement.requiredHostMemoryMb} MB livres e há ` +
+        `${availableForRequirement ?? "?"} MB. ${recommendation.summary}`
       ).trim();
     }
     const origin =
@@ -650,7 +794,7 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
     measuredBuildPeakMb: measuredPeakMb,
     selectedBuilderMb: memoryMb,
     cpuCount,
-    minimumCpuCores: minCpuCores,
+    minimumCpuCores: effectiveMinCpuCores,
     reason: blocked ? recommendation.summary : reason,
     evidence: recommendation.evidence.length > 0 ? recommendation.evidence : evidence,
     recommendation,
@@ -661,6 +805,10 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
     profileName,
     legacyOverride,
     auto: mode === "auto",
+    optimization,
+    lowMemory,
+    nodeHeapMb,
+    nodeOptions,
     memoryMb,
     cpuPercent,
     maxParallelism: Math.max(1, envPositiveInt(env, "KORRELO_BUILDKIT_MAX_PARALLELISM", 1)),
@@ -684,7 +832,8 @@ export function resolveBuildResourcePlan(input: BuildResourcePlanInput): BuildRe
 /** Formata o plano em uma linha curta para logs/DeployRecord. */
 export function formatBuildResourcePlan(plan: BuildResourcePlan): string {
   return (
-    `[build-plan] modo=${plan.mode} builder=${plan.memoryMb}MB cpu=${plan.cpuPercent}% ` +
+    `[build-plan] modo=${plan.mode} otimizacao=${plan.optimization} builder=${plan.memoryMb}MB ` +
+    `cpu=${plan.cpuPercent}%${plan.nodeHeapMb !== null ? ` heapNode=${plan.nodeHeapMb}MB` : ""} ` +
     `fonte=${plan.source} requisitoHost=${plan.requiredHostMemoryMb}MB ` +
     `disponivel=${plan.availableHostMemoryMb ?? "?"}MB bloqueado=${plan.blocked} ` +
     `diagnostico=${plan.diagnosis.code}`

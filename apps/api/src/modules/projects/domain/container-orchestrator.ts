@@ -89,6 +89,10 @@ export interface DeployConfig {
     cpuPercent: number;
     profileName: "economy" | "extended" | "auto";
     legacyOverride?: boolean;
+    /** Build de baixa memória (capacidades específicas via build args). */
+    lowMemory?: boolean;
+    nodeHeapMb?: number | null;
+    nodeOptions?: string | null;
   };
   /**
    * Fingerprint dos inputs de build (commit + Dockerfile + .dockerignore +

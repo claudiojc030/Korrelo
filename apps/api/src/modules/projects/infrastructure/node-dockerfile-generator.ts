@@ -101,7 +101,14 @@ export class NodeDockerfileGenerator implements DockerfileGenerator {
       // container, então sem este limite ele pode consumir a RAM inteira da
       // VPS (e derrubar o que está rodando). O valor vem do limite REAL do
       // builder, nunca do orçamento de staging.
-      `ENV NODE_OPTIONS="--max-old-space-size=${buildMemoryMb}"`,
+      ...(options.lowMemory
+        ? [
+            "ARG KORRELO_BUILD_LOW_MEMORY=1",
+            `ARG KORRELO_BUILD_NODE_OPTIONS="${options.nodeOptions ?? `--max-old-space-size=${buildMemoryMb}`}"`,
+            'ENV NODE_OPTIONS="${KORRELO_BUILD_NODE_OPTIONS}"',
+            'ENV KORRELO_BUILD_LOW_MEMORY="${KORRELO_BUILD_LOW_MEMORY}"',
+          ]
+        : [`ENV NODE_OPTIONS="--max-old-space-size=${buildMemoryMb}"`]),
       // Telemetria do Next escreve em disco/rede e não ajuda o build offline.
       "ENV NEXT_TELEMETRY_DISABLED=1",
       "ENV CI=1",

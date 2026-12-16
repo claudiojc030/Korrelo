@@ -21,6 +21,10 @@ export interface DockerfileGeneratorOptions {
    * RAM inteira da VPS (achado DEP-05).
    */
   buildMemoryMb?: number;
+  /** Modo de baixa memória: consome build args KORRELO_BUILD_* no Dockerfile. */
+  lowMemory?: boolean;
+  /** NODE_OPTIONS calculado pelo plano automático de baixa memória. */
+  nodeOptions?: string | null;
 }
 
 export interface DockerfileGenerator {

@@ -65,6 +65,31 @@ describe("DockerComposeFileBuilder (Wave 2)", () => {
     expect(compose).toContain("mem_limit: 300m");
   });
 
+  it("passa os build args do modo de baixa memória no bloco build", () => {
+    const compose = builder.build(
+      baseConfig({
+        buildFingerprint: "fingerprint-1",
+        buildResources: {
+          memoryMb: 1024,
+          cpuPercent: 60,
+          profileName: "auto",
+          lowMemory: true,
+          nodeHeapMb: 576,
+          nodeOptions: "--max-old-space-size=576 --max-semi-space-size=2 --v8-pool-size=1",
+        },
+      }),
+      "Node.js",
+    );
+    expect(compose).toContain('KORRELO_BUILD_LOW_MEMORY: "1"');
+    expect(compose).toContain(
+      'KORRELO_BUILD_NODE_OPTIONS: "--max-old-space-size=576 --max-semi-space-size=2 --v8-pool-size=1"',
+    );
+    expect(compose).toContain("build:");
+
+    const standard = builder.build(baseConfig(), "Node.js");
+    expect(standard).not.toContain("KORRELO_BUILD_LOW_MEMORY");
+  });
+
   it("sem healthcheck configurado, o compose não ganha healthcheck", () => {
     const compose = builder.build(baseConfig(), "Node.js");
     expect(compose).not.toContain("healthcheck:");

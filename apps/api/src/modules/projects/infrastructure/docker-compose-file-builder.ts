@@ -133,15 +133,31 @@ export class DockerComposeFileBuilder {
 
     // Labels da IMAGEM (não do container): provam projeto, commit e inputs
     // exatos do build. O reuso só aceita imagem cujo fingerprint bate.
+    const hasBuildLabels = Boolean(config.buildFingerprint && config.projectId && config.commitSha);
+    const buildArgsBlock = config.buildResources?.lowMemory
+      ? [
+          "      args:",
+          '        KORRELO_BUILD_LOW_MEMORY: "1"',
+          `        KORRELO_BUILD_NODE_OPTIONS: "${escapeYamlValue(
+            config.buildResources.nodeOptions ??
+              `--max-old-space-size=${config.buildResources.nodeHeapMb ?? 512}`,
+          )}"`,
+        ]
+      : [];
     const buildBlock =
-      config.buildFingerprint && config.projectId && config.commitSha
+      hasBuildLabels || buildArgsBlock.length > 0
         ? [
             "    build:",
             "      context: .",
-            "      labels:",
-            `        ${KORRELO_PROJECT_LABEL}: "${escapeYamlValue(config.projectId)}"`,
-            `        ${KORRELO_COMMIT_LABEL}: "${escapeYamlValue(config.commitSha)}"`,
-            `        ${KORRELO_BUILD_FINGERPRINT_LABEL}: "${escapeYamlValue(config.buildFingerprint)}"`,
+            ...(hasBuildLabels
+              ? [
+                  "      labels:",
+                  `        ${KORRELO_PROJECT_LABEL}: "${escapeYamlValue(config.projectId!)}"`,
+                  `        ${KORRELO_COMMIT_LABEL}: "${escapeYamlValue(config.commitSha!)}"`,
+                  `        ${KORRELO_BUILD_FINGERPRINT_LABEL}: "${escapeYamlValue(config.buildFingerprint!)}"`,
+                ]
+              : []),
+            ...buildArgsBlock,
           ]
         : ["    build: ."];
 

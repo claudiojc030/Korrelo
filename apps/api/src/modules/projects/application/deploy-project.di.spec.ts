@@ -2,6 +2,7 @@ import "reflect-metadata";
 import { Test } from "@nestjs/testing";
 import { DeployProjectUseCase } from "./deploy-project.use-case";
 import { SequentialDeployRunner } from "./sequential-deploy.runner";
+import { BuildResourcePlannerService } from "../infrastructure/build-resource-planner.service";
 
 /**
  * Regressão de INTEGRAÇÃO (DI real do Nest, sem mock do runner).
@@ -27,6 +28,26 @@ describe("DeployProjectUseCase — injeção do SequentialDeployRunner", () => {
     const injected = (useCase as unknown as { sequentialRunner: unknown }).sequentialRunner;
 
     expect(injected).toBe(runner);
+    expect(injected).not.toBeNull();
+  });
+
+  it("o container real entrega o dimensionamento automático de build ao use case", async () => {
+    const planner = { planForBuild: jest.fn() } as unknown as BuildResourcePlannerService;
+
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        DeployProjectUseCase,
+        { provide: SequentialDeployRunner, useValue: { prepare: jest.fn() } },
+        { provide: BuildResourcePlannerService, useValue: planner },
+      ],
+    })
+      .useMocker(() => ({}))
+      .compile();
+
+    const useCase = moduleRef.get(DeployProjectUseCase);
+    const injected = (useCase as unknown as { buildResourcePlanner: unknown }).buildResourcePlanner;
+
+    expect(injected).toBe(planner);
     expect(injected).not.toBeNull();
   });
 });

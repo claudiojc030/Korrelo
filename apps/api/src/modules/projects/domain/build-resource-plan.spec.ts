@@ -96,9 +96,10 @@ describe("dimensionamento automático do build", () => {
     expect(plan.evidence.join(" ")).toMatch(/saturaram o builder em 1280 MB/);
   });
 
-  it("bloqueia preventivamente em VPS insuficiente com diagnóstico e recomendação de RAM", () => {
+  it("bloqueia preventivamente em VPS insuficiente quando o modo de baixa memória está desabilitado", () => {
     const plan = resolveBuildResourcePlan(
       baseInput({
+        env: { KORRELO_BUILD_LOW_MEMORY: "0" },
         host: {
           totalMemMb: 4096,
           memAvailableMb: 1900,
@@ -108,6 +109,7 @@ describe("dimensionamento automático do build", () => {
       }),
     );
     expect(plan.blocked).toBe(true);
+    expect(plan.optimization).toBe("standard");
     expect(plan.diagnosis.code).toBe("host_memory_insufficient");
     expect(plan.diagnosis.severity).toBe("blocked");
     expect(plan.diagnosis.requiredHostMemoryMb).toBeGreaterThan(1900);
@@ -121,9 +123,10 @@ describe("dimensionamento automático do build", () => {
     expect(plan.diagnosis.recommendation.summary).toMatch(/VPS mínima estimada/);
   });
 
-  it("recomenda CPU mínima quando 1 vCPU não atende Next.js", () => {
+  it("recomenda CPU mínima quando 1 vCPU não atende Next.js e o modo de baixa memória está desabilitado", () => {
     const plan = resolveBuildResourcePlan(
       baseInput({
+        env: { KORRELO_BUILD_LOW_MEMORY: "0" },
         host: { totalMemMb: 8192, memAvailableMb: 6144, cpuCount: 1, diskFreeMb: 30_000 },
         observations: [completed(4500, 2000)],
       }),
@@ -132,6 +135,107 @@ describe("dimensionamento automático do build", () => {
     expect(plan.diagnosis.code).toBe("host_cpu_insufficient");
     expect(plan.diagnosis.recommendation.minimumCpuCores).toBe(2);
     expect(plan.diagnosis.recommendation.summary).toMatch(/CPU:/);
+  });
+
+  it("em 1 vCPU / 4 GB usa automaticamente o plano de baixa memória em vez de bloquear", () => {
+    const plan = resolveBuildResourcePlan(
+      baseInput({
+        host: { totalMemMb: 4096, memAvailableMb: 2400, cpuCount: 1, diskFreeMb: 30_000 },
+      }),
+    );
+    expect(plan.blocked).toBe(false);
+    expect(plan.mode).toBe("auto");
+    expect(plan.optimization).toBe("low-memory");
+    expect(plan.lowMemory).toBe(true);
+    expect(plan.source).toBe("low-memory-fallback");
+    expect(plan.memoryMb).toBe(1024);
+    expect(plan.nodeHeapMb).toBe(576);
+    expect(plan.nodeOptions).toBe(
+      "--max-old-space-size=576 --max-semi-space-size=2 --v8-pool-size=1",
+    );
+    expect(plan.cpuPercent).toBe(60);
+    expect(plan.requiredHostMemoryMb).toBe(1536);
+    expect(plan.diagnosis.code).toBe("low_memory_build");
+    expect(plan.diagnosis.recommendation.kind).toBe("none");
+    expect(plan.diagnosis.summary).toMatch(/baixa memória/);
+    expect(plan.evidence.join(" ")).toMatch(/fallback automático de baixa memória/);
+  });
+
+  it("KORRELO_BUILD_LOW_MEMORY=1 força o plano de baixa memória mesmo quando o host comporta o padrão", () => {
+    const plan = resolveBuildResourcePlan(
+      baseInput({ env: { KORRELO_BUILD_LOW_MEMORY: "1" } }),
+    );
+    expect(plan.mode).toBe("auto");
+    expect(plan.lowMemory).toBe(true);
+    expect(plan.memoryMb).toBe(1024);
+    expect(plan.diagnosis.code).toBe("low_memory_build");
+    expect(plan.evidence.join(" ")).toMatch(/forçou o plano de baixa memória/);
+  });
+
+  it("baixa memória ainda bloqueia quando nem os 1536 MB livres exigidos existem", () => {
+    const plan = resolveBuildResourcePlan(
+      baseInput({
+        host: { totalMemMb: 4096, memAvailableMb: 1000, cpuCount: 1, diskFreeMb: 30_000 },
+      }),
+    );
+    expect(plan.lowMemory).toBe(true);
+    expect(plan.blocked).toBe(true);
+    expect(plan.diagnosis.code).toBe("host_memory_insufficient");
+    expect(plan.diagnosis.requiredHostMemoryMb).toBe(1536);
+    expect(plan.diagnosis.shortfallMemoryMb).toBe(536);
+    expect(plan.diagnosis.recommendation.kind).toBe("increase_ram");
+    expect(plan.diagnosis.recommendation.minimumTotalRamMb).toBe(4632);
+    expect(plan.diagnosis.recommendation.summary).toMatch(/baixa memória/);
+  });
+
+  it("disco insuficiente não é mascarado pelo fallback de baixa memória", () => {
+    const plan = resolveBuildResourcePlan(
+      baseInput({
+        host: { totalMemMb: 8192, memAvailableMb: 8000, cpuCount: 2, diskFreeMb: 100 },
+        observations: [completed(1024, 1024)],
+        requiredDiskMb: 1000,
+      }),
+    );
+    expect(plan.lowMemory).toBe(false);
+    expect(plan.optimization).toBe("standard");
+    expect(plan.blocked).toBe(true);
+    expect(plan.diagnosis.code).toBe("host_disk_insufficient");
+    expect(plan.diagnosis.recommendation.kind).toBe("increase_disk");
+  });
+
+  it("em 1 vCPU com RAM sobrando ainda usa fallback de baixa memória em vez do bloqueio de CPU", () => {
+    const plan = resolveBuildResourcePlan(
+      baseInput({
+        host: { totalMemMb: 8192, memAvailableMb: 6144, cpuCount: 1, diskFreeMb: 30_000 },
+        observations: [completed(4500, 2000)],
+      }),
+    );
+    expect(plan.blocked).toBe(false);
+    expect(plan.lowMemory).toBe(true);
+    expect(plan.memoryMb).toBe(1024);
+    expect(plan.nodeHeapMb).toBe(576);
+    expect(plan.diagnosis.code).toBe("low_memory_build");
+    expect(plan.reason).toMatch(/CPU 1 < 2/);
+  });
+
+  it("KORRELO_BUILD_LOW_MEMORY=1 é ignorado em framework sem plano validado", () => {
+    const plan = resolveBuildResourcePlan(
+      baseInput({
+        env: { KORRELO_BUILD_LOW_MEMORY: "1" },
+        project: {
+          id: "proj-2",
+          name: "Outro",
+          stack: { language: "Node.js", framework: "Express", packageManager: "npm" },
+          productionLimitMb: 1024,
+          productionUsageMb: 500,
+          productionRunning: true,
+          stagingLimitMb: 512,
+        },
+      }),
+    );
+    expect(plan.lowMemory).toBe(false);
+    expect(plan.optimization).toBe("standard");
+    expect(plan.evidence.join(" ")).toMatch(/ignorado: framework Express/);
   });
 
   it("mantém perfis explícitos antigos sem alterar o limite escolhido", () => {

@@ -230,7 +230,8 @@ export class DeployProjectUseCase {
      * antigos sem ele mantêm o caminho legado/perfil explícito).
      */
     @Optional()
-    private readonly buildResourcePlanner: BuildResourcePlannerService | null = null,
+    @Inject(BuildResourcePlannerService)
+    private readonly buildResourcePlanner?: BuildResourcePlannerService,
   ) {}
 
   async executeJob(job: DeployJob): Promise<void> {
@@ -444,8 +445,11 @@ export class DeployProjectUseCase {
         const planLine = formatBuildResourcePlan(buildPlan);
         this.deployLogger.log("fetching", context, buildPlan.diagnosis.summary, {
           mode: buildPlan.mode,
+          optimization: buildPlan.optimization,
           builderMemoryMb: buildPlan.memoryMb,
           builderCpuPercent: buildPlan.cpuPercent,
+          nodeHeapMb: buildPlan.nodeHeapMb,
+          nodeOptions: buildPlan.nodeOptions,
           requiredHostMemoryMb: buildPlan.requiredHostMemoryMb,
           availableHostMemoryMb: buildPlan.availableHostMemoryMb,
           diagnosis: buildPlan.diagnosis.code,
@@ -473,7 +477,16 @@ export class DeployProjectUseCase {
       if (!hasCustomDockerfile) {
         const { dockerfile, dockerignore: generatedIgnore } = this.dockerfileGenerator.generate(stack, {
           useCacheMounts: await this.orchestrator.supportsBuildKit(),
-          buildMemoryMb: computeBuildHeapMb(buildPlan?.memoryMb ?? readIsolatedBuildConfig().memoryMb),
+          buildMemoryMb:
+            buildPlan?.lowMemory && buildPlan.nodeHeapMb !== null
+              ? buildPlan.nodeHeapMb
+              : computeBuildHeapMb(buildPlan?.memoryMb ?? readIsolatedBuildConfig().memoryMb),
+          ...(buildPlan?.lowMemory
+            ? {
+                lowMemory: true,
+                nodeOptions: buildPlan.nodeOptions,
+              }
+            : {}),
         });
         await fs.writeFile(dockerfilePath, dockerfile, "utf-8");
         if (!(await fileExists(path.join(projectPath, ".dockerignore")))) {
@@ -516,6 +529,9 @@ export class DeployProjectUseCase {
                 cpuPercent: buildPlan.cpuPercent,
                 profileName: buildPlan.profileName,
                 legacyOverride: buildPlan.legacyOverride,
+                lowMemory: buildPlan.lowMemory,
+                nodeHeapMb: buildPlan.nodeHeapMb,
+                nodeOptions: buildPlan.nodeOptions,
               },
             }
           : {}),

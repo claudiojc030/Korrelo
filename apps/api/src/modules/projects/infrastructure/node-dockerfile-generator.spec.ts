@@ -28,6 +28,26 @@ describe("NodeDockerfileGenerator (imagem base)", () => {
     expect(dockerfile).not.toContain("node:20");
   });
 
+  it("mantém o build de baixa memória opcional no Dockerfile", () => {
+    const generator = new NodeDockerfileGenerator();
+    const standard = generator.generate(stack, { buildMemoryMb: 700 }).dockerfile;
+    expect(standard).toContain('ENV NODE_OPTIONS="--max-old-space-size=700"');
+    expect(standard).not.toContain("KORRELO_BUILD_LOW_MEMORY");
+
+    const lowMemory = generator.generate(stack, {
+      buildMemoryMb: 576,
+      lowMemory: true,
+      nodeOptions: "--max-old-space-size=576 --max-semi-space-size=2 --v8-pool-size=1",
+    }).dockerfile;
+    expect(lowMemory).toContain("ARG KORRELO_BUILD_LOW_MEMORY=1");
+    expect(lowMemory).toContain(
+      'ARG KORRELO_BUILD_NODE_OPTIONS="--max-old-space-size=576 --max-semi-space-size=2 --v8-pool-size=1"',
+    );
+    expect(lowMemory).toContain('ENV NODE_OPTIONS="${KORRELO_BUILD_NODE_OPTIONS}"');
+    expect(lowMemory).toContain('ENV KORRELO_BUILD_LOW_MEMORY="${KORRELO_BUILD_LOW_MEMORY}"');
+    expect(lowMemory).toContain("RUN npm run build");
+  });
+
   it("mantém o build reprodutível e a imagem final sem devDependencies", () => {
     const { dockerfile } = new NodeDockerfileGenerator().generate(stack, { buildMemoryMb: 700 });
 

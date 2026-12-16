@@ -72,13 +72,27 @@ describe("BuildResourcePlannerService", () => {
     expect(plan.blocked).toBe(false);
   });
 
-  it("bloqueia com recomendação quando o host não comporta o fallback do framework", async () => {
+  it("quando o host não comporta o fallback padrão usa o plano de baixa memória", async () => {
     const planner = service({ memAvailableMb: 1800, diskFreeMb: 40_000 });
     const plan = await planner.planForBuild({
       project: project(),
       productionLimitMb: 1024,
       stagingReservationMb: 0,
       env: {},
+    });
+    expect(plan.blocked).toBe(false);
+    expect(plan.lowMemory).toBe(true);
+    expect(plan.memoryMb).toBe(1024);
+    expect(plan.diagnosis.code).toBe("low_memory_build");
+  });
+
+  it("bloqueia com recomendação quando o host não comporta nem o fallback de baixa memória", async () => {
+    const planner = service({ memAvailableMb: 1000, diskFreeMb: 40_000 });
+    const plan = await planner.planForBuild({
+      project: project(),
+      productionLimitMb: 1024,
+      stagingReservationMb: 0,
+      env: { KORRELO_BUILD_LOW_MEMORY: "0" },
     });
     expect(plan.blocked).toBe(true);
     expect(plan.diagnosis.code).toBe("host_memory_insufficient");

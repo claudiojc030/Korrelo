@@ -158,6 +158,33 @@ automático o CPU vem do plano (até 2 núcleos). `KORRELO_AUTO_BUILD_*` permite
 ajustes explícitos de fallback/margem para manutenção avançada, sempre
 documentados na evidência do plano.
 
+## Modo de baixa memória (1 vCPU / 4 GB)
+
+Em host bloqueado por RAM/CPU (por exemplo 1 vCPU / 4 GB com serviços
+comerciais ativos), o modo automático tenta um plano de baixa memória para
+`Next.js` antes de bloquear: builder **1024 MB**, CPU 60% de 1 núcleo, heap
+Node **576 MB** e `--max-semi-space-size=2 --v8-pool-size=1`, exigindo
+**1536 MB** de `MemAvailable` (fórmula e piso do watchdog inalterados).
+`KORRELO_BUILD_LOW_MEMORY=1` força o modo; `=0` desabilita o fallback e mantém
+o bloqueio/recomendação padrão. Perfis explícitos continuam intocados.
+
+O Korrelo passa `KORRELO_BUILD_LOW_MEMORY=1` e `KORRELO_BUILD_NODE_OPTIONS` via
+`build.args` do compose e `ARG/ENV` no Dockerfile gerado. O projeto precisa
+honrar essa variável (contrato opt-in); o patch Mesatta correspondente está
+preparado separadamente para aprovação em
+`korrelo-preservation/mesatta-low-memory-proposal-20261216` e ainda **não foi
+aplicado** ao repositório Mesatta. Evidência completa, técnicas testadas e a
+limitação de typecheck (que não cabe no builder de 1024 MB) estão em
+`docs/ops/build-low-memory.md`.
+
+Validação completa no laboratório descartável 1 vCPU / 4 GB / 2 GB swap com
+serviços protegidos vivos: build frio do Mesatta real com o patch passou em
+286,8 s (anon pico 732 MB), staging e promoção passaram; build seguinte com
+cache quente passou em 269,2 s (anon pico 760 MB), sem OOM nem cancelamento do
+watchdog; numa falha intencional de saúde em produção o rollback restaurou a
+imagem anterior. Serviços protegidos ficaram 100% 2xx durante as janelas de
+build. Logs e métricas detalhadas em `docs/ops/build-low-memory.md`.
+
 ## Limitações e pontos de atenção
 
 - O primeiro deploy de um projeto Next.js sem histórico usa o fallback de
