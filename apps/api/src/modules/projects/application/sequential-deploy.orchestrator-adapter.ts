@@ -21,6 +21,16 @@ export function adaptContainerOrchestrator(
       if (!orchestrator.buildCandidate) throw new Error("orquestrador sem buildCandidate");
       return orchestrator.buildCandidate(config);
     },
+    buildLowMemoryStage: (config: DeployConfig, stage) => {
+      if (!orchestrator.buildLowMemoryStage) {
+        throw new Error("orquestrador sem buildLowMemoryStage");
+      }
+      return orchestrator.buildLowMemoryStage(config, stage);
+    },
+    releaseBuildResources: (reason: string) => {
+      if (!orchestrator.releaseBuildResources) return Promise.resolve({ released: false });
+      return orchestrator.releaseBuildResources(reason);
+    },
     cancelBuild: () => {
       if (!orchestrator.cancelBuild) return Promise.resolve({ cancelled: false });
       return orchestrator.cancelBuild();

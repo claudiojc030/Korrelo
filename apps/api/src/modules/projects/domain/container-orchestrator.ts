@@ -1,3 +1,5 @@
+import type { LowMemoryBuildStageInvocation, LowMemoryStagedBuildConfig } from "./low-memory-staged-build";
+
 export const CONTAINER_ORCHESTRATOR = Symbol("CONTAINER_ORCHESTRATOR");
 /**
  * Compose ESTÁVEL de produção.
@@ -114,6 +116,8 @@ export interface DeployConfig {
    * configuração da stack). Vai como label da imagem para validar reuso.
    */
   buildFingerprint?: string;
+  /** Manifesto opt-in de build em etapas cacheaveis (low memory). */
+  lowMemoryStaged?: LowMemoryStagedBuildConfig | null;
   databases: DatabaseServiceConfig[];
   // Deploy sem downtime: builda e testa numa instância de teste (porta e
   // container à parte) ANTES de mexer na versão em produção. Ver
@@ -246,6 +250,16 @@ export interface ContainerOrchestrator {
    * criar/recriar container. Não toca na produção.
    */
   buildCandidate?(config: DeployConfig): Promise<string>;
+  /**
+   * Build de UMA etapa cacheavel (output cacheonly) ou da imagem final
+   * (output docker/load) no builder isolado. Usado pelo pipeline em etapas.
+   */
+  buildLowMemoryStage?(
+    config: DeployConfig,
+    stage: LowMemoryBuildStageInvocation,
+  ): Promise<string>;
+  /** Libera o container do builder entre etapas mantendo o cache (--keep-state). */
+  releaseBuildResources?(reason: string): Promise<unknown>;
   /** Cancela SOMENTE o builder isolado; nunca produção/daemon. */
   cancelBuild?(): Promise<unknown>;
   /** Amostra somente-leitura do cgroup do builder (métricas do build). */

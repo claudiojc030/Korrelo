@@ -146,10 +146,14 @@ Jobs `interrupted` continuam exigindo retry manual; o boot não os reexecuta.
 
 - Teto padrão: `KORRELO_BUILDKIT_CACHE_MAX=2GB`.
 - O cleanup do deploy executa `docker buildx prune --builder <nome>
-  --max-used-space 2GB --force`. Remove apenas cache do builder dedicado.
+  --max-used-space 2GB --force --timeout 60s`. Remove apenas cache do builder
+  dedicado; se o container do builder não existir, ele é recriado com
+  `--keep-state` só para alcançar o volume de cache e liberado em seguida.
 - Nunca executa `docker system prune`, `docker image prune -a`, remoção de
   volume comercial ou remoção de imagem `commit-*` em uso.
-- Se o builder não existir, o GC é um no-op seguro.
+- Builds com manifesto `.korrelo-build.json` usam etapas cacheáveis
+  (`--output type=cacheonly` → `--load`) e liberam o builder com `--keep-state`
+  entre etapas; ver `docs/ops/staged-low-memory-build.md`.
 
 ## Rollout seguro
 

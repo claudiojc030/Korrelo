@@ -86,7 +86,9 @@ import {
   PROJECT_DOMAIN_ALIAS_REPOSITORY,
   type ProjectDomainAliasRepository,
 } from "../domain/project-domain-alias.repository";
-import { SequentialDeployRunner } from "./sequential-deploy.runner";
+import { SequentialDeployError, SequentialDeployRunner } from "./sequential-deploy.runner";
+import { readLowMemoryStagedBuildConfig } from "../infrastructure/low-memory-staged-build";
+import type { LowMemoryStagedBuildConfig } from "../domain/low-memory-staged-build";
 import { isSequentialBuildEnabledForProject, isSequentialDeployCandidate } from "./sequential-deploy.enablement";
 import {
   assessStagingIsolation,
@@ -560,6 +562,20 @@ export class DeployProjectUseCase {
         job.withImageInfo({ previousImage, candidateImage, imageTag }),
       );
 
+      let lowMemoryStaged: LowMemoryStagedBuildConfig | null = null;
+      if (buildPlan?.lowMemory) {
+        try {
+          lowMemoryStaged = await readLowMemoryStagedBuildConfig(projectPath);
+        } catch (error) {
+          throw new DeployFailure(
+            `Manifesto de build em etapas invalido (.korrelo-build.json): ${
+              error instanceof Error ? error.message : String(error)
+            }. Nada foi construido; a producao nao foi tocada.`,
+            false,
+          );
+        }
+      }
+
       deployConfig = {
         projectPath,
         containerName,
@@ -567,6 +583,7 @@ export class DeployProjectUseCase {
         containerPort: stack.recommendedPort ?? 3000,
         memoryLimitMb: plan.productionLimitMb,
         buildFingerprint,
+        ...(lowMemoryStaged ? { lowMemoryStaged } : {}),
         ...(buildPlan?.auto
           ? {
               buildResources: {
@@ -1365,6 +1382,10 @@ export class DeployProjectUseCase {
         }
       }
 
+      if (error instanceof SequentialDeployError && error.buildLog) {
+        deployRecord = deployRecord.appendLog(`--- build (sequencial) ---\n${error.buildLog}`);
+      }
+
       await this.deployRecordRepository.save(deployRecord.withResult("failed", message));
       const jobNow = (await this.deployJobRepository.findById(job.id)) ?? job;
       await this.deployJobRepository.save(
@@ -1545,12 +1566,8 @@ export class DeployProjectUseCase {
       }
 
       const result = await this.orchestrator.pruneUnusedBuildArtifacts();
-      const imageLine = result.imagePrune.ok
-        ? "imagens dangling: ok"
-        : `imagens dangling: FALHOU (${result.imagePrune.error ?? "erro desconhecido"})`;
-      const builderLine = result.builderPrune.ok
-        ? `cache BuildKit: ok (reserva ${result.reservedSpace})`
-        : `cache BuildKit: FALHOU (${result.builderPrune.error ?? "erro desconhecido"})`;
+      const imageLine = "prune global de imagens: desativado (limpeza por job)";
+      const builderLine = "prune global do builder: desativado";
       const isolatedLine = result.isolatedBuilderPrune
         ? result.isolatedBuilderPrune.ok
           ? `cache do builder isolado: ok (${result.isolatedBuilderPrune.output ?? "podado"})`

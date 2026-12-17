@@ -1,6 +1,10 @@
 import type { DeployConfig } from "../domain/container-orchestrator";
 import type { BuildResourceWatchdog } from "../infrastructure/build-resource-watchdog";
 import type { BuildCgroupSample } from "../infrastructure/build-cgroup";
+import type {
+  LowMemoryBuildStageInvocation,
+  LowMemoryStagedBuildConfig,
+} from "../domain/low-memory-staged-build";
 import {
   BuildTelemetryRecorder,
   formatBuildTelemetry,
@@ -26,6 +30,13 @@ import { readIsolatedBuildConfig } from "../infrastructure/isolated-buildkit-bui
 
 export interface SequentialPhaseOrchestrator {
   buildCandidate(config: DeployConfig): Promise<string>;
+  /** Build de uma etapa cacheavel ou da imagem final (low memory). */
+  buildLowMemoryStage?(
+    config: DeployConfig,
+    stage: LowMemoryBuildStageInvocation,
+  ): Promise<string>;
+  /** Libera o container do builder entre etapas mantendo cache (--keep-state). */
+  releaseBuildResources?(reason: string): Promise<unknown>;
   /** Cancela SOMENTE o builder isolado; nunca produção/daemon. */
   cancelBuild?(): Promise<unknown>;
   /** Amostra somente-leitura do cgroup do builder; nunca toca produção. */
@@ -98,6 +109,8 @@ export class SequentialDeployError extends Error {
     message: string,
     readonly imageBuilt = false,
     readonly stagingStarted = false,
+    /** Log parcial da construção (preservado no DeployRecord em falha/cancelamento). */
+    readonly buildLog: string = "",
   ) {
     super(message);
     this.name = "SequentialDeployError";
@@ -215,6 +228,27 @@ export class SequentialDeployRunner {
           legacyOverride: buildConfig.legacyOverride,
         },
       });
+      const stagedConfig = input.config.lowMemoryStaged ?? null;
+      if (stagedConfig) {
+        if (
+          typeof this.orchestrator.buildLowMemoryStage !== "function" ||
+          typeof this.orchestrator.releaseBuildResources !== "function"
+        ) {
+          throw new SequentialDeployError(
+            "build",
+            "Manifesto de build em etapas presente, mas o orquestrador nao suporta build em etapas cacheaveis. Nada foi construido.",
+          );
+        }
+        const stagedResult = await this.runStagedLowMemoryBuild({
+          input,
+          staged: stagedConfig,
+          telemetry,
+          buildStartedAt,
+        });
+        buildLog = stagedResult.buildLog;
+        buildTelemetry = telemetry.summary();
+        buildDurationMs = stagedResult.buildDurationMs;
+      } else {
       const buildPromise = this.orchestrator.buildCandidate(input.config);
       const canCancelBuild = typeof this.orchestrator.cancelBuild === "function";
       const cgroupProvider =
@@ -248,8 +282,14 @@ export class SequentialDeployRunner {
         buildLog = await buildPromise;
       } catch (error) {
         watchdogHandle?.stop();
-        telemetry.finish("failed", error instanceof Error ? error.message : String(error));
+        const rawError = error instanceof Error ? error.message : String(error);
+        telemetry.finish("failed", rawError);
         telemetryLine = formatBuildTelemetry(telemetry.summary());
+        const partialBuildLog = `[build-stage] name=legacy status=${
+          watchdogCancelReason ? "cancelled" : "failed"
+        } elapsedMs=${Date.now() - buildStartedAt} reason=${JSON.stringify(
+          watchdogCancelReason ?? "build-error",
+        )}\n${rawError}\n${telemetryLine}`;
         // Timeout do cliente não garante que o BuildKit parou. Em QUALQUER
         // falha, remove o builder isolado para encerrar trabalho pesado.
         if (!watchdogCancelReason && canCancelBuild) {
@@ -267,12 +307,18 @@ export class SequentialDeployRunner {
           throw new SequentialDeployError(
             "build",
             `Build interrompido pelo watchdog para proteger a VPS: ${watchdogCancelReason}. ` +
-              `Nenhum container de produção foi tocado.\n${telemetryLine}`,
+              `Nenhum container de producao foi tocado.\n${telemetryLine}`,
+            false,
+            false,
+            partialBuildLog,
           );
         }
         throw new SequentialDeployError(
           "build",
-          `Build falhou antes de qualquer container: ${error instanceof Error ? error.message : String(error)}\n${telemetryLine}`,
+          `Build falhou antes de qualquer container: ${rawError}\n${telemetryLine}`,
+          false,
+          false,
+          partialBuildLog,
         );
       } finally {
         watchdogHandle?.stop();
@@ -283,12 +329,16 @@ export class SequentialDeployRunner {
         throw new SequentialDeployError(
           "build",
           `Build interrompido pelo watchdog para proteger a VPS: ${watchdogCancelReason}. ` +
-            `Nenhum container de produção foi tocado.\n${telemetryLine}`,
+            `Nenhum container de producao foi tocado.\n${telemetryLine}`,
+          false,
+          false,
+          `${buildLog}\n${telemetryLine}`,
         );
       }
       buildLog = `${buildLog}\n${telemetryLine}`;
       buildTelemetry = telemetry.summary();
       buildDurationMs = Date.now() - buildStartedAt;
+      }
 
       builtImageId = await this.orchestrator.imageId(reference);
       if (!builtImageId) {
@@ -382,6 +432,232 @@ export class SequentialDeployRunner {
   }
 
   /** Reuso por labels completas (prova máxima: projeto+commit+fingerprint). */
+  /**
+   * Build em etapas cacheaveis no builder isolado: cada etapa roda em uma
+   * invocacao buildx propria, com watchdog proprio; o builder e liberado
+   * (--keep-state) entre etapas e o host e reavaliado antes de continuar.
+   */
+  private async runStagedLowMemoryBuild(params: {
+    input: SequentialPrepareInput;
+    staged: LowMemoryStagedBuildConfig;
+    telemetry: BuildTelemetryRecorder;
+    buildStartedAt: number;
+  }): Promise<{ buildLog: string; buildDurationMs: number }> {
+    const { input, staged, telemetry, buildStartedAt } = params;
+    const orchestrator = this.orchestrator;
+    const canCancelBuild = typeof orchestrator.cancelBuild === "function";
+    const cgroupProvider =
+      typeof orchestrator.readBuildCgroup === "function"
+        ? () => orchestrator.readBuildCgroup!()
+        : undefined;
+    const stages: LowMemoryBuildStageInvocation[] = [
+      ...staged.stages.map((item) => ({
+        name: item.name,
+        target: item.target,
+        phase: "cacheonly" as const,
+      })),
+      { name: "image", target: staged.finalTarget, phase: "final" as const },
+    ];
+    const logLines: string[] = [];
+    const appendLog = (line: string) => {
+      logLines.push(line);
+    };
+    const log = (line: string) => {
+      logLines.push(line);
+      input.log(line);
+    };
+    let currentStage = "preflight";
+    try {
+      for (let i = 0; i < stages.length; i++) {
+        const stage = stages[i];
+        currentStage = stage.name;
+        if (i > 0) {
+          const wait = await this.preflight.waitForSafeHost({
+            phase: "build",
+            productionLimitMb: input.productionLimitMb,
+            productionContainerName: input.productionContainerName,
+            requiredMemoryMb: input.buildRequirementMb,
+            stagingReservationMb: 0,
+            log: input.log,
+          });
+          if (!wait.safe) {
+            throw new SequentialDeployError(
+              "preflight-build",
+              `Recursos insuficientes antes da etapa ${stage.name} (${wait.reason ?? "sem folga"}). ` +
+                "Etapas ja concluidas ficaram preservadas no cache; producao intocada.",
+              false,
+              false,
+              logLines.join("\n"),
+            );
+          }
+        }
+        log(
+          `[build-stage] name=${stage.name} phase=${stage.phase} target=${stage.target ?? "(default)"} ` +
+            `status=started at=${new Date().toISOString()}`,
+        );
+        const stageStartedAt = Date.now();
+        let stageCancelReason: string | null = null;
+        const watchdogHandle =
+          this.watchdog && canCancelBuild
+            ? this.watchdog.start({
+                log: input.log,
+                telemetry,
+                cgroupProvider,
+                minimumMemAvailableMb: Math.max(
+                  input.buildRequirementMb,
+                  readBuildThresholds().memAvailableMb,
+                ),
+                onCritical: async (reason) => {
+                  stageCancelReason = reason;
+                  input.log(`[build] cancelando builder isolado na etapa ${stage.name}: ${reason}`);
+                  try {
+                    const pending = orchestrator.cancelBuild!();
+                    stageCancelPromise = Promise.resolve(pending).then(
+                      () => undefined,
+                      () => undefined,
+                    );
+                    await pending;
+                  } catch (error) {
+                    input.log(
+                      `[build] falha ao cancelar builder isolado: ${
+                        error instanceof Error ? error.message : String(error)
+                      }`,
+                    );
+                  }
+                },
+              })
+            : null;
+        let stageOutput = "";
+        let stageCancelPromise: Promise<void> | null = null;
+        try {
+          stageOutput = await orchestrator.buildLowMemoryStage!(input.config, stage);
+        } catch (error) {
+          watchdogHandle?.stop();
+          const elapsedMs = Date.now() - stageStartedAt;
+          const rawMessage = error instanceof Error ? error.message : String(error);
+          const status = stageCancelReason ? "cancelled" : "failed";
+          appendLog(
+            `[build-stage] name=${stage.name} phase=${stage.phase} target=${
+              stage.target ?? "(default)"
+            } status=${status} elapsedMs=${elapsedMs} reason=${JSON.stringify(
+              stageCancelReason ?? "build-error",
+            )}`,
+          );
+          if (rawMessage) appendLog(rawMessage);
+          if (!stageCancelReason) {
+            try {
+              await orchestrator.releaseBuildResources!(`erro na etapa ${stage.name}`);
+            } catch (releaseError) {
+              appendLog(
+                `[build-stage] release-warning: ${
+                  releaseError instanceof Error ? releaseError.message : String(releaseError)
+                }`,
+              );
+            }
+            telemetry.finish("failed", rawMessage);
+          }
+          const telemetryText = formatBuildTelemetry(telemetry.summary());
+          appendLog(telemetryText);
+          if (stageCancelReason) {
+            throw new SequentialDeployError(
+              "build",
+              `Build interrompido pelo watchdog na etapa ${stage.name} para proteger a VPS: ${stageCancelReason}. ` +
+                `Etapas concluidas ja estao no cache; nenhum container de producao foi tocado.\n${telemetryText}`,
+              false,
+              false,
+              logLines.join("\n"),
+            );
+          }
+          throw new SequentialDeployError(
+            "build",
+            `Build falhou na etapa ${stage.name} antes de qualquer container: ${rawMessage}\n${telemetryText}`,
+            false,
+            false,
+            logLines.join("\n"),
+          );
+        }
+        watchdogHandle?.stop();
+        const elapsedMs = Date.now() - stageStartedAt;
+        if (stageOutput) {
+          appendLog(`--- etapa ${stage.name} (${stage.target ?? "default"}) ---`);
+          appendLog(stageOutput);
+        }
+        if (stageCancelReason) {
+          // O watchdog disparou durante a etapa, mas o comando buildx pode
+          // terminar antes do container do builder ser removido. Mesmo com
+          // retorno do comando, a etapa e tratada como CANCELADA: nunca
+          // promove staging/producao e preserva o log parcial.
+          if (stageCancelPromise) await stageCancelPromise;
+          appendLog(
+            `[build-stage] name=${stage.name} phase=${stage.phase} target=${
+              stage.target ?? "(default)"
+            } status=cancelled elapsedMs=${elapsedMs} reason=${JSON.stringify(stageCancelReason)}`,
+          );
+          const telemetryText = formatBuildTelemetry(telemetry.summary());
+          appendLog(telemetryText);
+          throw new SequentialDeployError(
+            "build",
+            `Build interrompido pelo watchdog na etapa ${stage.name} para proteger a VPS: ${stageCancelReason}. ` +
+              `Etapas concluidas ja estao no cache; nenhum container de producao foi tocado.\n${telemetryText}`,
+            false,
+            false,
+            logLines.join("\n"),
+          );
+        }
+        log(
+          `[build-stage] name=${stage.name} phase=${stage.phase} target=${stage.target ?? "(default)"} ` +
+            `status=completed elapsedMs=${elapsedMs}${/\bCACHED\b/.test(stageOutput) ? " cacheHint=CACHED" : ""}`,
+        );
+        try {
+          await orchestrator.releaseBuildResources!(`fim da etapa ${stage.name}`);
+        } catch (releaseError) {
+          log(
+            `[build-stage] release-warning name=${stage.name}: ${
+              releaseError instanceof Error ? releaseError.message : String(releaseError)
+            }`,
+          );
+        }
+      }
+      telemetry.finish("completed", null);
+      const telemetryText = formatBuildTelemetry(telemetry.summary());
+      return {
+        buildLog: `${logLines.join("\n")}\n${telemetryText}`,
+        buildDurationMs: Date.now() - buildStartedAt,
+      };
+    } catch (error) {
+      if (error instanceof SequentialDeployError) {
+        if (!error.buildLog) {
+          throw new SequentialDeployError(
+            error.phase,
+            error.message,
+            error.imageBuilt,
+            error.stagingStarted,
+            logLines.join("\n"),
+          );
+        }
+        throw error;
+      }
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      telemetry.finish("failed", rawMessage);
+      const telemetryText = formatBuildTelemetry(telemetry.summary());
+      appendLog(`[build-stage] name=${currentStage} status=failed reason=unexpected-error`);
+      appendLog(rawMessage);
+      appendLog(telemetryText);
+      try {
+        await orchestrator.releaseBuildResources!(`erro inesperado na etapa ${currentStage}`);
+      } catch {
+        /* best effort */
+      }
+      throw new SequentialDeployError(
+        "build",
+        `Build falhou na etapa ${currentStage} antes de qualquer container: ${rawMessage}\n${telemetryText}`,
+        false,
+        false,
+        logLines.join("\n"),
+      );
+    }
+  }
+
   private isReusableMetadata(
     config: DeployConfig,
     metadata: {

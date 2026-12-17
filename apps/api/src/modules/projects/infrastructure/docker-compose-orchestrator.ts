@@ -14,7 +14,12 @@ import type {
 } from "../domain/container-orchestrator";
 import { COMPOSE_FILENAME } from "../domain/container-orchestrator";
 import { readImageRetentionExtra } from "../domain/image-gc-planner";
-import { SHARED_NETWORK } from "./docker-compose-file-builder";
+import {
+  KORRELO_BUILD_FINGERPRINT_LABEL,
+  KORRELO_COMMIT_LABEL,
+  KORRELO_PROJECT_LABEL,
+  SHARED_NETWORK,
+} from "./docker-compose-file-builder";
 import { IsolatedBuildKitBuilder, type IsolatedBuildLimitsOverride } from "./isolated-buildkit-builder";
 
 const execFile = promisify(execFileCallback);
@@ -43,13 +48,6 @@ const STAGING_TIMEOUT_MS = 30 * 60 * 1000;
 const REMOVE_STAGING_TIMEOUT_MS = 30_000;
 const PRUNE_TIMEOUT_MS = 60_000;
 /**
- * Timeout do prune do BuildKit.
- *
- * Maior que o dos outros comandos de limpeza de propósito: remover vários GB
- * de cache numa VPS de 1 vCPU com I/O lento pode passar de 60s. Continua
- * FINITO - o worker nunca fica preso esperando a limpeza.
- */
-const BUILD_CACHE_PRUNE_TIMEOUT_MS = 300_000;
 
 /**
  * Quantas imagens VERSINADAS do projeto são mantidas além da atual e da
@@ -213,6 +211,91 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
    * Sobe o staging usando a imagem JÁ construída. `--no-build` impede build
    * duplicado e `--no-deps` impede tocar no banco de produção.
    */
+  /**
+   * Builda uma etapa cacheavel (`phase=cacheonly`) ou a imagem final
+   * (`phase=final`) com buildx direto no builder isolado. O cacheonly grava
+   * as camadas no volume de estado do builder sem exportar/importar imagem;
+   * a etapa final reusa as camadas em cache e carrega a imagem no Docker.
+   */
+  async buildLowMemoryStage(
+    config: DeployConfig,
+    stage: import("../domain/low-memory-staged-build").LowMemoryBuildStageInvocation,
+  ): Promise<string> {
+    if (!config.buildResources?.lowMemory) {
+      throw new InternalServerErrorException(
+        apiError("LOW_MEMORY_STAGE_UNSUPPORTED", "Etapa cacheavel exige buildResources.lowMemory=true."),
+      );
+    }
+    const imageTag = this.requireImageTag(config, "build");
+    const isolation = await this.isolatedBuildEnvironment(config.buildResources);
+    const builderName = isolation.builderName;
+    if (!builderName) {
+      throw new InternalServerErrorException(
+        apiError(
+          "CONTAINER_BUILD_FAILED",
+          "Build em etapas exige builder isolado comprovado; o builder padrao do daemon nao sera usado.",
+        ),
+      );
+    }
+    const nodeOptions =
+      config.buildResources.nodeOptions ??
+      `--max-old-space-size=${config.buildResources.nodeHeapMb ?? 512}`;
+    const args = [
+      "buildx",
+      "build",
+      "--builder",
+      builderName,
+      "--progress=plain",
+      "--build-arg",
+      "KORRELO_BUILD_LOW_MEMORY=1",
+      "--build-arg",
+      `KORRELO_BUILD_NODE_OPTIONS=${nodeOptions}`,
+    ];
+    if (config.projectId) args.push("--label", `${KORRELO_PROJECT_LABEL}=${config.projectId}`);
+    if (config.commitSha) args.push("--label", `${KORRELO_COMMIT_LABEL}=${config.commitSha}`);
+    if (config.buildFingerprint) {
+      args.push("--label", `${KORRELO_BUILD_FINGERPRINT_LABEL}=${config.buildFingerprint}`);
+    }
+    if (stage.target) args.push("--target", stage.target);
+    if (stage.phase === "cacheonly") {
+      args.push("--output", "type=cacheonly");
+    } else {
+      if (!config.imageName) {
+        throw new InternalServerErrorException(
+          apiError("CONTAINER_BUILD_FAILED", "imageName ausente para a etapa final do build."),
+        );
+      }
+      args.push("--tag", `${config.imageName}:${imageTag}`, "--load");
+    }
+    args.push(".");
+    const build = await this.withLowPriority("docker", args);
+    try {
+      const { stdout, stderr } = await execFile(build.command, build.args, {
+        cwd: config.projectPath,
+        timeout: STAGING_TIMEOUT_MS,
+        env: this.composeEnvironment(imageTag, isolation.env),
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      return combineOutput(stdout, stderr);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new InternalServerErrorException(
+        apiError(
+          "CONTAINER_BUILD_FAILED",
+          `Falha ao construir a etapa ${stage.name} do deploy: ${message}\n${execOutputOf(error)}`,
+        ),
+      );
+    }
+  }
+
+  /** Libera o container do builder entre etapas mantendo o cache (--keep-state). */
+  async releaseBuildResources(reason: string): Promise<unknown> {
+    if (!this.isolatedBuilder) {
+      return { released: false, detail: "builder isolado nao injetado" };
+    }
+    return this.isolatedBuilder.release(reason);
+  }
+
   async startStaging(config: DeployConfig): Promise<string> {
     const imageTag = this.requireImageTag(config, "staging");
     await this.ensureSharedNetwork();
@@ -1050,45 +1133,20 @@ export class DockerComposeOrchestrator implements ContainerOrchestrator {
    * NÃO lança: devolve o resultado de cada comando para quem chama registrar.
    */
   async pruneUnusedBuildArtifacts(): Promise<BuildArtifactPruneResult> {
-    const run = async (args: string[], timeoutMs: number): Promise<BuildArtifactPruneOutcome> => {
-      try {
-        const { stdout, stderr } = await execFile("docker", args, { timeout: timeoutMs });
-        return {
-          ok: true,
-          output: combineOutput(stdout, stderr).slice(0, 500) || null,
-          error: null,
-        };
-      } catch (error) {
-        return {
-          ok: false,
-          output: execOutputOf(error).slice(0, 500) || null,
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-    };
-
-    // Sem --keep-storage, "docker builder prune -f" só remove cache que o
-    // BuildKit já considera 100% sem referência - numa VPS que só faz deploy
-    // sequencial (nunca dois builds em paralelo), a cadeia de camadas antigas
-    // fica presa como "em uso" e o cache cresce sem limite. A reserva força um
-    // teto real. --keep-storage foi renomeado para --reserved-space nas
-    // versões mais novas do Docker (a flag antiga é aceita mas ignorada com
-    // aviso de "deprecated", sem limitar nada).
-    const imagePrune = await run(["image", "prune", "-f"], PRUNE_TIMEOUT_MS);
-    const builderPrune = await run(
-      ["builder", "prune", "-f", "--reserved-space", BUILD_CACHE_RESERVE],
-      BUILD_CACHE_PRUNE_TIMEOUT_MS,
-    );
+    // Prune GLOBAL de imagens/builder foi removido: o pipeline sequencial
+    // limpa apenas residuos do proprio job e o cache do builder isolado,
+    // com teto. Imagens, volumes e caches da producao/rollback ficam fora.
+    const skipped = (reason: string): BuildArtifactPruneOutcome => ({
+      ok: true,
+      output: reason,
+      error: null,
+    });
+    const imagePrune = skipped("prune global de imagens desativado pela politica por job");
+    const builderPrune = skipped("prune global do builder desativado pela politica por job");
     const isolatedBuilderPrune = this.isolatedBuilder
       ? await this.isolatedBuilder.pruneCache()
       : undefined;
 
-    if (!imagePrune.ok) {
-      this.logger.warn(`Falha ao limpar imagens dangling: ${imagePrune.error}`);
-    }
-    if (!builderPrune.ok) {
-      this.logger.warn(`Falha ao limpar cache de build: ${builderPrune.error}`);
-    }
     if (isolatedBuilderPrune && !isolatedBuilderPrune.ok) {
       this.logger.warn(`Falha ao limpar cache do builder isolado: ${isolatedBuilderPrune.error}`);
     }

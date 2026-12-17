@@ -201,6 +201,18 @@ Artefatos em `C:\Users\Trabalho\korrelo-preservation\mesatta-low-memory-proposal
 Em builds normais (`KORRELO_BUILD_LOW_MEMORY` ausente/0), o Dockerfile executa
 `npm run build` (`next build`) exatamente como antes, sem pular checagens.
 
+## Checkpoints em etapas cacheáveis (2026-12-17)
+
+O Mesatta passou a expor alvos intermediários no Dockerfile e um manifesto
+`.korrelo-build.json` (commit local `63d4c81a…`). O Korrelo executa cada alvo
+com `--output type=cacheonly`, libera o builder com `--keep-state` entre
+etapas, reavalia o host e persiste logs/etapa exata em cancelamento/falha; a
+imagem final usa `--load`. O cache do builder isolado tem teto de 2 GB no
+cleanup por job e nenhum prune global de imagens/builder é executado. Detalhes,
+contrato do manifesto e evidência completa (frio, incremental, cancelado e
+retomado, erro TS2322, deploy blue-green real com Mongo/uploads/rollback):
+`docs/ops/staged-low-memory-build.md`.
+
 ## Validação completa no laboratório
 
 Host descartável WSL2 real: **1 vCPU / 4 GB RAM / 2 GB swap** (`nproc=1`,

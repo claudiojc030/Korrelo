@@ -392,6 +392,14 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
    * do BuildKit, encerrando o trabalho pesado; o daemon, os containers de
    * produção, volumes e bancos não são tocados.
    */
+  /**
+   * Libera o container do builder (processos/buildkitd) mantendo o estado de
+   * cache pelo volume nomeado (--keep-state). Nunca toca em produção.
+   */
+  async release(reason: string): Promise<BuildCancelResult> {
+    return this.cancel(`liberacao: ${reason}`);
+  }
+
   async cancel(reason: string): Promise<BuildCancelResult> {
     const config = this.activeConfig ?? this.config;
     const removed = await this.exec(buildxRemoveArgs(config.name, true), BUILDX_CANCEL_TIMEOUT_MS);
@@ -435,9 +443,29 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
    */
   async pruneCache(): Promise<BuildArtifactPruneOutcome> {
     const config = this.activeConfig ?? this.config;
-    const exists = await this.inspectBuilder(config.name);
-    if (!exists) {
-      return { ok: true, output: "builder isolado ausente; nada a limpar", error: null };
+    let created = false;
+    try {
+      const exists = await this.inspectBuilder(config.name);
+      if (!exists) {
+        // O container do builder foi liberado entre etapas com --keep-state.
+        // Recria apenas o builder isolado para alcancar o volume de cache e
+        // aplica o teto; depois remove o container novamente.
+        await this.ensure({
+          memoryMb: config.memoryMb,
+          cpuPercent: config.cpuPercent,
+          profileName: config.profileName,
+          legacyOverride: config.legacyOverride,
+        });
+        created = true;
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        output: null,
+        error: `builder isolado nao pode ser aberto para prune de cache: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      };
     }
     const result = await this.exec(
       [
@@ -454,12 +482,14 @@ export class IsolatedBuildKitBuilder implements OnModuleInit {
       BUILDX_CANCEL_TIMEOUT_MS,
     );
     if (result.exitCode !== 0) {
+      if (created) await this.release("fim do prune de cache com erro").catch(() => undefined);
       return {
         ok: false,
         output: this.errorText(result),
         error: this.errorText(result),
       };
     }
+    if (created) await this.release("fim do prune de cache").catch(() => undefined);
     return {
       ok: true,
       output: (result.stdout || result.stderr || "").trim().slice(0, 500) || "cache do builder podado",
