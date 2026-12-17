@@ -13,8 +13,8 @@ verdadeiros; caso contrário o deploy segue exatamente o fluxo anterior:
 - o job é de promoção (não `staging`/`build`);
 - o projeto não tem `skipStagingTest`;
 - o isolamento do staging permite o pipeline sequencial
-  (`stagingIsolation.sequentialAllowed` — banco/volume compartilhados, como no
-  staging sequencial existente);
+  (`stagingIsolation.sequentialAllowed` — banco/rede/env compartilhados no
+  staging sequencial existente; uploads usam volume próprio de staging);
 - o projeto tem `customDomain` e o `DomainProvisioner` implementa `switchPort`;
 - o orquestrador implementa `startCandidate`, `removeCandidate`,
   `stopContainer`, `startContainer` e `removeContainer`;
@@ -100,8 +100,10 @@ job), preservando a imagem anterior para recuperação.
 ## Banco, volumes, migrações e serviços de instância única
 
 O candidato é um segundo processo da mesma aplicação contra o mesmo banco e
-volumes (`uploads-data`) do projeto, exatamente como o staging sequencial já
-faz. O Korrelo não executa migrações por conta própria; portanto:
+volume de produção (`uploads-data`) do projeto. O staging sequencial usa um
+volume de uploads próprio (`uploads-staging-data`) e não acessa os uploads
+comerciais da produção. O Korrelo não executa migrações por conta própria;
+portanto:
 
 - migrações de banco aplicadas no startup da aplicação precisam ser
   compatíveis com a versão anterior ainda servindo tráfego durante a

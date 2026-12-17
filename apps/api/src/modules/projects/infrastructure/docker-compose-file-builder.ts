@@ -22,6 +22,9 @@ const LOGGING_BLOCK = [
 // nomeado, então sobrevive a redeploy (diferente do resto do container, que
 // é recriado do zero a cada build) e o backup.js sabe exatamente onde copiar.
 const UPLOADS_VOLUME = "uploads-data";
+// O staging sequencial recebe um volume PRÓPRIO: nunca monta o volume de
+// uploads da produção (dados comerciais não podem ser expostos ao teste).
+const STAGING_UPLOADS_VOLUME = "uploads-staging-data";
 const UPLOADS_MOUNT_PATH = "/app/uploads";
 
 // Rede externa compartilhada por TODOS os projetos, criada uma vez pelo
@@ -98,7 +101,7 @@ function buildHealthcheckTest(
 @Injectable()
 export class DockerComposeFileBuilder {
   build(config: DeployConfig, stackLanguage: string | null = null): string {
-    const volumeNames = [UPLOADS_VOLUME];
+    const volumeNames = [UPLOADS_VOLUME, STAGING_UPLOADS_VOLUME];
 
     const dependsOnDb =
       config.databases.length > 0
@@ -225,7 +228,7 @@ export class DockerComposeFileBuilder {
       "    ports:",
       `      - "127.0.0.1:${config.staging.hostPort}:${config.containerPort}"`,
       "    volumes:",
-      `      - ${UPLOADS_VOLUME}:${UPLOADS_MOUNT_PATH}`,
+      `      - ${STAGING_UPLOADS_VOLUME}:${UPLOADS_MOUNT_PATH}`,
       `    mem_limit: ${stagingMemoryLimit}m`,
       ...stagingMemswapBlock,
       ...stagingResourceLimits,

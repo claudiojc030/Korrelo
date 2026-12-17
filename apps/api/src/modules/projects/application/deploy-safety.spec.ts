@@ -858,7 +858,8 @@ describe("deploy de projeto - proteção da produção", () => {
 
       expect(preview.staging.sharesProductionDatabase).toBe(true);
       expect(preview.warnings.join(" ")).toContain("banco de produção");
-      expect(preview.warnings.join(" ")).toContain("uploads-data");
+      expect(preview.staging.sharesProductionVolume).toBe(false);
+      expect(preview.warnings.join(" ")).not.toContain("uploads-data");
     });
   });
 

@@ -438,7 +438,7 @@ export class DeployProjectUseCase {
       const stagingIsolation = assessStagingIsolation(
         {
           sharesDatabase: managedContainerDatabases.length > 0,
-          sharesUploads: true,
+          sharesUploads: false,
           sharesNetwork: true,
           sharesEnv: true,
         },

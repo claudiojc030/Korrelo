@@ -26,10 +26,12 @@ export interface StagingIsolationAssessment {
 /**
  * Classificação REAL do staging atual.
  *
- * O compose do Korrelo monta `app_staging` com o mesmo volume de uploads,
- * a mesma rede e o mesmo env_file do app; quando há banco gerenciado, o
- * staging também fala com o banco de produção (--no-deps impede recriá-lo,
- * não impede a conexão). Portanto o padrão é SHARED, nunca "isolated".
+ * O compose do Korrelo monta `app_staging` com a mesma rede e o mesmo
+ * env_file do app (e, quando há banco gerenciado, fala com o banco de
+ * produção; --no-deps impede recriá-lo, não impede a conexão). Uploads de
+ * staging ficam em volume próprio (`uploads-staging-data`), isolados da
+ * produção. Enquanto houver rede/env/banco compartilhados, o padrão é
+ * SHARED, nunca "isolated".
  */
 export function assessStagingIsolation(
   facts: StagingIsolationFacts,

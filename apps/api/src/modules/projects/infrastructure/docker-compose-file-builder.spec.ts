@@ -54,6 +54,33 @@ describe("DockerComposeFileBuilder (Wave 2)", () => {
     expect(appBlock).not.toContain("korrelo.ephemeral");
   });
 
+  it("app e candidato compartilham uploads-data; app_staging usa volume próprio sem dados da produção", () => {
+    const compose = builder.build(
+      baseConfig({
+        candidate: { containerName: "korrelo-app-1234abcd-candidate", hostPort: 3102 },
+      }),
+      "Node.js",
+    );
+    const appBlock = compose.slice(compose.indexOf("  app:"), compose.indexOf("  app_staging:"));
+    const stagingBlock = compose.slice(
+      compose.indexOf("  app_staging:"),
+      compose.indexOf("  app_candidate:"),
+    );
+    const candidateBlock = compose.slice(
+      compose.indexOf("  app_candidate:"),
+      compose.lastIndexOf("\nvolumes:"),
+    );
+
+    expect(appBlock).toContain("- uploads-data:/app/uploads");
+    expect(appBlock).not.toContain("uploads-staging-data");
+    expect(candidateBlock).toContain("- uploads-data:/app/uploads");
+    expect(candidateBlock).not.toContain("uploads-staging-data");
+    expect(stagingBlock).toContain("- uploads-staging-data:/app/uploads");
+    expect(stagingBlock).not.toContain("- uploads-data:/app/uploads");
+    expect(compose).toContain("  uploads-data:\n");
+    expect(compose).toContain("  uploads-staging-data:\n");
+  });
+
   it("o arquivo de ambiente fica FORA do diretório do projeto", () => {
     const compose = builder.build(baseConfig(), "Node.js");
     expect(compose).toContain("- /tmp/secrets/app-1234abcd/.env.korrelo");

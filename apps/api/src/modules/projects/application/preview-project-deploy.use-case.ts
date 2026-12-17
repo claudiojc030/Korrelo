@@ -205,8 +205,9 @@ export class PreviewProjectDeployUseCase {
     const isolation = assessStagingIsolation(
       {
         sharesDatabase: managedDatabases.some((db) => db.type !== "custom"),
-        // O compose atual sempre monta `uploads-data` nos dois serviços.
-        sharesUploads: true,
+        // App/candidato usam `uploads-data`; o staging usa volume próprio
+        // (`uploads-staging-data`) e não acessa uploads da produção.
+        sharesUploads: false,
         sharesNetwork: true,
         sharesEnv: true,
       },
@@ -225,10 +226,6 @@ export class PreviewProjectDeployUseCase {
           "workers/cron/pollers; variáveis KORRELO_STAGING_* também só chegam ao teste.",
       );
     }
-    warnings.push(
-      "O container de TESTE compartilha o volume 'uploads-data' com a produção: " +
-        "o staging pode escrever no volume de uploads em produção.",
-    );
     if (isolation.blocker) warnings.push(isolation.blocker);
     if (!commitPinned) {
       warnings.push(
@@ -346,10 +343,10 @@ export class PreviewProjectDeployUseCase {
         // banco/volume de produção.
         noDeps: true,
         sharesProductionDatabase: managedDatabases.length > 0,
-        sharesProductionVolume: true,
+        sharesProductionVolume: false,
         note:
           "o container de teste roda em paralelo à produção e NÃO é isolado: " +
-          "compartilha banco, uploads, rede e env quando existirem",
+          "compartilha banco, rede e env quando existirem; uploads usam volume próprio de staging (sem dados da produção)",
       },
       warnings,
       health: {
