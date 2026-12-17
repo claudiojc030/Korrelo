@@ -65,16 +65,27 @@ env.set("KORRELO_BUILDKIT_CPU_PERCENT", "60");
 // A admissão precisa estar liberada para release da janela e para o deploy pelo painel.
 env.delete("KORRELO_BUILD_ADMISSION_DISABLED");
 
+// Plano de baixa memoria homologado no laboratorio com o commit Mesatta
+// 13238036869b24288563a6e87c062c2071ec0941 (builder 1280 MB / heap 576 MB).
+const LOW_MEMORY_ENV = {
+  KORRELO_AUTO_BUILD_LOW_MEMORY_MB: "1280",
+  KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB: "576",
+  KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB: "2",
+  KORRELO_AUTO_BUILD_V8_POOL_SIZE: "1",
+};
+
 if (mode === "economy") {
   // Economy explícito: remove os flags Auto/Low Memory; o helper/verificações
   // legadas continuam válidos. Não mexe em allowlist/kill-switch sequenciais.
   env.delete("KORRELO_BUILD_AUTO");
   env.delete("KORRELO_BUILD_LOW_MEMORY");
+  for (const key of Object.keys(LOW_MEMORY_ENV)) env.delete(key);
 }
 
 if (mode === "auto-lowmem") {
   env.set("KORRELO_BUILD_AUTO", "1");
   env.set("KORRELO_BUILD_LOW_MEMORY", "1");
+  for (const [key, value] of Object.entries(LOW_MEMORY_ENV)) env.set(key, value);
   const existing = String(env.get("KORRELO_SEQUENTIAL_PROJECTS") || "")
     .split(",")
     .map((item) => item.trim())
@@ -103,6 +114,10 @@ const summary = {
     KORRELO_BUILDKIT_CPU_PERCENT: env.get("KORRELO_BUILDKIT_CPU_PERCENT"),
     KORRELO_BUILD_AUTO: env.get("KORRELO_BUILD_AUTO") ?? "absent",
     KORRELO_BUILD_LOW_MEMORY: env.get("KORRELO_BUILD_LOW_MEMORY") ?? "absent",
+    KORRELO_AUTO_BUILD_LOW_MEMORY_MB: env.get("KORRELO_AUTO_BUILD_LOW_MEMORY_MB") ?? "absent",
+    KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB: env.get("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB") ?? "absent",
+    KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB: env.get("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB") ?? "absent",
+    KORRELO_AUTO_BUILD_V8_POOL_SIZE: env.get("KORRELO_AUTO_BUILD_V8_POOL_SIZE") ?? "absent",
     KORRELO_SEQUENTIAL_PROJECTS: env.has("KORRELO_SEQUENTIAL_PROJECTS") ? "set" : "absent",
     KORRELO_SEQUENTIAL_BUILD: env.has("KORRELO_SEQUENTIAL_BUILD") ? "present" : "absent",
     KORRELO_BUILD_ADMISSION_DISABLED: env.has("KORRELO_BUILD_ADMISSION_DISABLED") ? "present" : "absent",

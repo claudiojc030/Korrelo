@@ -72,6 +72,10 @@ const checks = {
   extendedAuthorized: env.get("KORRELO_BUILD_EXTENDED_AUTHORIZED") ? "present" : "absent",
   auto: env.get("KORRELO_BUILD_AUTO") ?? "absent",
   lowMemory: env.get("KORRELO_BUILD_LOW_MEMORY") ?? "absent",
+  lowMemoryMb: env.get("KORRELO_AUTO_BUILD_LOW_MEMORY_MB") ?? "absent",
+  lowMemoryHeapMb: env.get("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB") ?? "absent",
+  lowMemorySemiSpaceMb: env.get("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB") ?? "absent",
+  v8PoolSize: env.get("KORRELO_AUTO_BUILD_V8_POOL_SIZE") ?? "absent",
   sequentialProjects: env.get("KORRELO_SEQUENTIAL_PROJECTS") ?? "absent",
   sequentialBuild: env.has("KORRELO_SEQUENTIAL_BUILD") ? "present" : "absent",
   admissionDisabled: env.has("KORRELO_BUILD_ADMISSION_DISABLED") ? "present" : "absent",
@@ -85,10 +89,18 @@ if (checks.admissionDisabled !== "absent") failures.push("KORRELO_BUILD_ADMISSIO
 if (mode === "economy") {
   if (checks.auto !== "absent") failures.push("KORRELO_BUILD_AUTO presente no modo economy");
   if (checks.lowMemory !== "absent") failures.push("KORRELO_BUILD_LOW_MEMORY presente no modo economy");
+  if (checks.lowMemoryMb !== "absent") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_MB presente no modo economy");
+  if (checks.lowMemoryHeapMb !== "absent") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB presente no modo economy");
+  if (checks.lowMemorySemiSpaceMb !== "absent") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB presente no modo economy");
+  if (checks.v8PoolSize !== "absent") failures.push("KORRELO_AUTO_BUILD_V8_POOL_SIZE presente no modo economy");
 }
 if (mode === "auto-lowmem") {
   if (checks.auto !== "1") failures.push("KORRELO_BUILD_AUTO != 1");
   if (checks.lowMemory !== "1") failures.push("KORRELO_BUILD_LOW_MEMORY != 1");
+  if (checks.lowMemoryMb !== "1280") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_MB != 1280");
+  if (checks.lowMemoryHeapMb !== "576") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB != 576");
+  if (checks.lowMemorySemiSpaceMb !== "2") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB != 2");
+  if (checks.v8PoolSize !== "1") failures.push("KORRELO_AUTO_BUILD_V8_POOL_SIZE != 1");
   if (checks.sequentialProjects !== "absent" && !checks.sequentialProjects.split(",").map((s) => s.trim()).includes(projectId)) {
     failures.push("KORRELO_SEQUENTIAL_PROJECTS não contém o projeto Mesatta");
   }

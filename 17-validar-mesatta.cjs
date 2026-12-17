@@ -147,6 +147,10 @@ async function main() {
   }
   if ((coreEnv.get("KORRELO_BUILD_AUTO") || "") !== "1") fail("KORRELO_BUILD_AUTO != 1 após o deploy");
   if ((coreEnv.get("KORRELO_BUILD_LOW_MEMORY") || "") !== "1") fail("KORRELO_BUILD_LOW_MEMORY != 1 após o deploy");
+  if ((coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_MB") || "") !== "1280") fail("KORRELO_AUTO_BUILD_LOW_MEMORY_MB != 1280 after deploy");
+  if ((coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB") || "") !== "576") fail("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB != 576 after deploy");
+  if ((coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB") || "") !== "2") fail("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB != 2 after deploy");
+  if ((coreEnv.get("KORRELO_AUTO_BUILD_V8_POOL_SIZE") || "") !== "1") fail("KORRELO_AUTO_BUILD_V8_POOL_SIZE != 1 after deploy");
   if ((coreEnv.get("KORRELO_BUILDKIT_MEMORY_MB") || "") !== "1024" || (coreEnv.get("KORRELO_BUILDKIT_CPU_PERCENT") || "") !== "60") {
     fail("perfil legado Economy 1024/60 divergiu após o deploy");
   }
@@ -373,6 +377,12 @@ async function main() {
           if (!/promo[cç][aã]o blue-green conclu[ií]da sem downtime/i.test(log)) {
             fail("log do DeployRecord não evidencia 'promoção blue-green concluída sem downtime'");
           }
+          if (!/\[build-plan\][^\n]*builder=1280MB/i.test(log)) {
+            fail("log do DeployRecord nǜo evidencia build-plan com builder=1280MB");
+          }
+          if (!/"memoryMb":1280/.test(log)) {
+            fail("log do DeployRecord nǜo evidencia telemetria do builder com memoryMb=1280");
+          }
           const imageMatches = log.match(/commit-[a-f0-9]{12}-[a-f0-9]{12}/i);
           recordSummary = {
             id: latestRecord.id, triggeredBy: latestRecord.triggeredBy, commitHash: latestRecord.commitHash,
@@ -402,6 +412,10 @@ async function main() {
       head, tree, candidate: process.env.CANDIDATE_SHA,
       auto: coreEnv.get("KORRELO_BUILD_AUTO") || null,
       lowMemory: coreEnv.get("KORRELO_BUILD_LOW_MEMORY") || null,
+      lowMemoryMb: coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_MB") || null,
+      lowMemoryHeapMb: coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB") || null,
+      lowMemorySemiSpaceMb: coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB") || null,
+      v8PoolSize: coreEnv.get("KORRELO_AUTO_BUILD_V8_POOL_SIZE") || null,
       profile: coreEnv.get("KORRELO_BUILD_PROFILE") || "absent",
     },
     mesattaCommit: mesattaSha,

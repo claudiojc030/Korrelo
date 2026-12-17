@@ -173,6 +173,10 @@ async function main() {
   if ((coreEnv.get("KORRELO_BUILDKIT_CPU_PERCENT") || "") !== "60") fail("KORRELO_BUILDKIT_CPU_PERCENT != 60");
   if ((coreEnv.get("KORRELO_BUILD_AUTO") || "") !== "1") fail("KORRELO_BUILD_AUTO != 1");
   if ((coreEnv.get("KORRELO_BUILD_LOW_MEMORY") || "") !== "1") fail("KORRELO_BUILD_LOW_MEMORY != 1");
+  if ((coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_MB") || "") !== "1280") fail("KORRELO_AUTO_BUILD_LOW_MEMORY_MB != 1280");
+  if ((coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB") || "") !== "576") fail("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB != 576");
+  if ((coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB") || "") !== "2") fail("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB != 2");
+  if ((coreEnv.get("KORRELO_AUTO_BUILD_V8_POOL_SIZE") || "") !== "1") fail("KORRELO_AUTO_BUILD_V8_POOL_SIZE != 1");
   const allowlist = String(coreEnv.get("KORRELO_SEQUENTIAL_PROJECTS") || "").split(",").map((s) => s.trim()).filter(Boolean);
   if (!allowlist.includes(project.id)) fail("KORRELO_SEQUENTIAL_PROJECTS não contém o projectId do Mesatta");
   if (coreEnv.has("KORRELO_SEQUENTIAL_BUILD")) fail("KORRELO_SEQUENTIAL_BUILD presente (deve usar allowlist por projeto)");
@@ -393,12 +397,18 @@ async function main() {
           if (bp.auto !== true) fail("buildPlan.auto != true");
           if (bp.lowMemory !== true) fail("buildPlan.lowMemory != true (modo Low Memory não selecionado)");
           if (bp.optimization !== "low-memory") fail(`buildPlan.optimization=${bp.optimization} (esperado low-memory)`);
-          if (bp.memoryMb !== 1024) fail(`buildPlan.memoryMb=${bp.memoryMb} (esperado 1024)`);
+          if (bp.memoryMb !== 1280) fail(`buildPlan.memoryMb=${bp.memoryMb} (esperado 1280)`);
           if (bp.cpuPercent !== 60) fail(`buildPlan.cpuPercent=${bp.cpuPercent} (esperado 60)`);
           if (bp.nodeHeapMb !== 576) fail(`buildPlan.nodeHeapMb=${bp.nodeHeapMb} (esperado 576)`);
+          if (bp.nodeOptions !== "--max-old-space-size=576 --max-semi-space-size=2 --v8-pool-size=1") {
+            fail(`buildPlan.nodeOptions=${bp.nodeOptions} (esperado --max-old-space-size=576 --max-semi-space-size=2 --v8-pool-size=1)`);
+          }
           if (bp.blocked !== false) fail(`buildPlan.blocked=${bp.blocked} (${bp.diagnosis?.summary || "sem diagnóstico"})`);
           const reqMb = Number(bp.requiredHostMemoryMb);
           const availMb = Number(bp.availableHostMemoryMb);
+          if (!Number.isFinite(reqMb) || reqMb !== 1792) {
+            fail(`buildPlan.requiredHostMemoryMb=${bp.requiredHostMemoryMb} (esperado 1792 = builder 1280 + auxiliares 256 + margem 256)`);
+          }
           if (!Number.isFinite(reqMb) || !Number.isFinite(availMb) || availMb < reqMb) {
             fail(`buildPlan memória host insuficiente/ilegível: disponível=${bp.availableHostMemoryMb} MB exigido=${bp.requiredHostMemoryMb} MB`);
           }
@@ -479,6 +489,10 @@ async function main() {
       head, tree, candidate: process.env.CANDIDATE_SHA, profile: profile || "absent",
       auto: coreEnv.get("KORRELO_BUILD_AUTO") || null,
       lowMemory: coreEnv.get("KORRELO_BUILD_LOW_MEMORY") || null,
+      lowMemoryMb: coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_MB") || null,
+      lowMemoryHeapMb: coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB") || null,
+      lowMemorySemiSpaceMb: coreEnv.get("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB") || null,
+      v8PoolSize: coreEnv.get("KORRELO_AUTO_BUILD_V8_POOL_SIZE") || null,
       sequentialProjects: coreEnv.get("KORRELO_SEQUENTIAL_PROJECTS") || null,
     },
     mesattaCommit: mesattaSha,
