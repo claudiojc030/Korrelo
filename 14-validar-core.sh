@@ -37,21 +37,43 @@ let pmList = [];
 try { pmList = JSON.parse(run("pm2", ["jlist"], 20000).stdout || "[]"); } catch {}
 const appName = (cfg.pm2Apps && cfg.pm2Apps[0]) || "korrelo-api";
 const app = pmList.find((x) => x && x.name === appName);
-const picked = {};
-if (app && app.pm2_env) {
-  const e = app.pm2_env; const nested = e.env && typeof e.env === "object" ? e.env : {};
-  for (const key of ["KORRELO_BUILD_PROFILE", "KORRELO_BUILD_EXTENDED_AUTHORIZED", "KORRELO_BUILDKIT_MEMORY_MB", "KORRELO_BUILDKIT_CPU_PERCENT"]) {
-    const v = Object.prototype.hasOwnProperty.call(e, key) ? e[key] : nested[key];
-    if (typeof v === "string" && v.trim()) picked[key] = v;
-  }
-}
-const eff = { ...envFile, ...picked };
+const procEnv = {};
+if (app && app.pid) {
+  try {
+    for (const entry of fs.readFileSync(`/proc/${app.pid}/environ`, "utf8").split("\0")) {
+      if (!entry) continue;
+      const i = entry.indexOf("=");
+      if (i > 0) procEnv[entry.slice(0, i)] = entry.slice(i + 1);
+    }
+  } catch { /* collected as failure below */ }
+} else failures.push("processo PM2 do Core não encontrado após rollout");
+if (Object.keys(procEnv).length === 0) failures.push("environ do novo processo PM2 não pôde ser lido");
+const eff = { ...envFile, ...procEnv };
 const profRaw = eff.KORRELO_BUILD_PROFILE ? String(eff.KORRELO_BUILD_PROFILE).trim().toLowerCase() : null;
 const extAuth = /^(1|true|yes|on)$/i.test(String(eff.KORRELO_BUILD_EXTENDED_AUTHORIZED || "").trim());
-const memVal = eff.KORRELO_BUILDKIT_MEMORY_MB ? String(eff.KORRELO_BUILDKIT_MEMORY_MB).trim() : "1024";
-const cpuVal = eff.KORRELO_BUILDKIT_CPU_PERCENT ? String(eff.KORRELO_BUILDKIT_CPU_PERCENT).trim() : "60";
+const memVal = String(eff.KORRELO_BUILDKIT_MEMORY_MB ?? "").trim();
+const cpuVal = String(eff.KORRELO_BUILDKIT_CPU_PERCENT ?? "").trim();
 if ((profRaw && profRaw !== "economy") || extAuth || memVal !== "1024" || cpuVal !== "60") {
-  failures.push(`perfil efetivo não é Economy 1024/60: profile=${profRaw || "default"} extended=${extAuth} memory=${memVal} cpu=${cpuVal}`);
+  failures.push(`perfil legado/efetivo inválido: profile=${profRaw || "default"} extended=${extAuth} memory=${memVal} cpu=${cpuVal}`);
+}
+if (String(eff.KORRELO_BUILD_AUTO ?? "").trim() !== "1") failures.push("KORRELO_BUILD_AUTO != 1 após rollout");
+if (String(eff.KORRELO_BUILD_LOW_MEMORY ?? "").trim() !== "1") failures.push("KORRELO_BUILD_LOW_MEMORY != 1 após rollout");
+if (String(eff.KORRELO_AUTO_BUILD_LOW_MEMORY_MB ?? "").trim() !== "1280") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_MB != 1280 após rollout");
+if (String(eff.KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB ?? "").trim() !== "576") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB != 576 após rollout");
+if (String(eff.KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB ?? "").trim() !== "2") failures.push("KORRELO_AUTO_BUILD_LOW_MEMORY_SEMI_SPACE_MB != 2 após rollout");
+if (String(eff.KORRELO_AUTO_BUILD_V8_POOL_SIZE ?? "").trim() !== "1") failures.push("KORRELO_AUTO_BUILD_V8_POOL_SIZE != 1 após rollout");
+if (Object.prototype.hasOwnProperty.call(eff, "KORRELO_SEQUENTIAL_BUILD") && String(eff.KORRELO_SEQUENTIAL_BUILD ?? "").trim() !== "") failures.push("KORRELO_SEQUENTIAL_BUILD presente após rollout");
+if (Object.prototype.hasOwnProperty.call(eff, "KORRELO_BUILD_ADMISSION_DISABLED") && String(eff.KORRELO_BUILD_ADMISSION_DISABLED ?? "").trim() !== "") failures.push("KORRELO_BUILD_ADMISSION_DISABLED presente após rollout");
+let projectId = "";
+try {
+  const db = info.databasePath;
+  const q = run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", String(db || ""), "SELECT id FROM Project WHERE lower(name) LIKE '%mesatta%' OR COALESCE(containerName,'') LIKE '%mesatta%' ORDER BY name LIMIT 1;"], 10000);
+  projectId = String(q.stdout || "").trim();
+} catch {}
+if (!projectId) failures.push("projeto Mesatta não resolvido para validar allowlist");
+else {
+  const allowlist = String(eff.KORRELO_SEQUENTIAL_PROJECTS || "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (!allowlist.includes(projectId)) failures.push("KORRELO_SEQUENTIAL_PROJECTS não contém o projeto Mesatta após rollout");
 }
 if (!curl(cfg.apiHealthUrl)) failures.push("API health falhou");
 if (!curl(cfg.webHealthUrl)) failures.push("Web health falhou");

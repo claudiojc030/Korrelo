@@ -9,10 +9,10 @@ BASE="${KORRELO_OPS_BASE:-$(ls -1dt "$HOME"/korrelo-release-ops-* 2>/dev/null | 
 source "$BASE/runtime-env.sh"
 TARGET_SHA="${CANDIDATE_SHA:?CANDIDATE_SHA ausente}"
 TARGET_TREE="${CANDIDATE_TREE:?CANDIDATE_TREE ausente}"
-RELEASE_BRANCH="${KORRELO_CORE_BRANCH:-release/low-memory-bluegreen}"
+RELEASE_BRANCH="${KORRELO_CORE_BRANCH:-release/staged-lowmemory-20261217}"
 [ -e "$BASE/staging-path" ] && { echo "ABORT: staging já preparado em $(cat "$BASE/staging-path"); não reutilizar/remover sem revisão" >&2; exit 1; }
 
-STAGING="$(mktemp -d "$HOME/korrelo-staging-1a0b38a-XXXXXX")"
+STAGING="$(mktemp -d "$HOME/korrelo-staging-e41edac-XXXXXX")"
 chmod 700 "$STAGING"
 ORIGIN_URL="$(git -C "$REPO" remote get-url origin)"
 [ -n "$ORIGIN_URL" ] || { echo "ABORT: remote origin ausente em $REPO" >&2; exit 1; }
@@ -40,6 +40,12 @@ grep -q 'switchPort' "$STAGING/apps/api/src/modules/projects/infrastructure/ngin
 grep -q 'runBlueGreenPromotion' "$STAGING/apps/api/src/modules/projects/application/deploy-project.use-case.ts"
 grep -q 'class SequentialDeployRunner' "$STAGING/apps/api/src/modules/projects/application/sequential-deploy.runner.ts"
 grep -q 'KORRELO_SEQUENTIAL_PROJECTS' "$STAGING/apps/api/src/modules/projects/application/sequential-deploy.enablement.ts"
+grep -q 'async buildLowMemoryStage' "$STAGING/apps/api/src/modules/projects/infrastructure/docker-compose-orchestrator.ts"
+grep -q 'async releaseBuildResources' "$STAGING/apps/api/src/modules/projects/infrastructure/docker-compose-orchestrator.ts"
+grep -q 'readLowMemoryStagedBuildConfig' "$STAGING/apps/api/src/modules/projects/application/deploy-project.use-case.ts"
+grep -q 'lowMemoryStaged' "$STAGING/apps/api/src/modules/projects/application/deploy-project.use-case.ts"
+grep -q 'parseLowMemoryStagedBuildManifest' "$STAGING/apps/api/src/modules/projects/domain/low-memory-staged-build.ts"
+grep -q 'async pruneCache' "$STAGING/apps/api/src/modules/projects/infrastructure/isolated-buildkit-builder.ts"
 printf '%s\n' "$STAGING" > "$BASE/staging-path"
 chmod 600 "$BASE/staging-path"
 echo "STAGING_CORE_OK=$STAGING"

@@ -11,7 +11,7 @@ STAGING="$(cat "$BASE/staging-path" 2>/dev/null || true)"
 [ -f "$BASE/protections-verified.json" ] || { echo "ABORT: execute primeiro o 11-preparar-config-protecoes.sh" >&2; exit 1; }
 TARGET_SHA="${CANDIDATE_SHA:?CANDIDATE_SHA ausente}"
 TARGET_TREE="${CANDIDATE_TREE:?CANDIDATE_TREE ausente}"
-RELEASE_BRANCH="${KORRELO_CORE_BRANCH:-release/low-memory-bluegreen}"
+RELEASE_BRANCH="${KORRELO_CORE_BRANCH:-release/staged-lowmemory-20261217}"
 WINDOW_FILE="${KORRELO_BUILD_EXCLUSIVE_FILE:-$HOME/.korrelo/build-exclusive.json}"
 [ ! -e "$WINDOW_FILE" ] || { echo "ABORT: janela exclusiva residual presente em $WINDOW_FILE; encerre pelo endpoint oficial antes (05-fechar-janela-exclusiva.sh)" >&2; exit 1; }
 if [ -n "${DB_PATH:-}" ] && [ -f "$DB_PATH" ]; then

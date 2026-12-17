@@ -18,7 +18,7 @@ const path = require("node:path");
 const cp = require("node:child_process");
 
 const [mesattaShaArg, apiBaseArg = ""] = process.argv.slice(2);
-const mesattaSha = String(mesattaShaArg || process.env.MESATTA_PATCH_SHA || "13238036869b24288563a6e87c062c2071ec0941").trim().toLowerCase();
+const mesattaSha = String(mesattaShaArg || process.env.MESATTA_PATCH_SHA || "63d4c81a32e2a2e9bea7d7df942c1f177dcb6662").trim().toLowerCase();
 if (!/^[a-f0-9]{40}$/.test(mesattaSha)) {
   console.error("uso: 17-validar-mesatta.cjs <MESATTA_PATCH_SHA_40> [API_BASE]");
   process.exit(2);
@@ -382,6 +382,9 @@ async function main() {
           }
           if (!/"memoryMb":1280/.test(log)) {
             fail("log do DeployRecord nǜo evidencia telemetria do builder com memoryMb=1280");
+          }
+          if (!/\[build-stage\] name=compile\b/.test(log) || !/\[build-stage\] name=typecheck\b/.test(log) || !/\[build-stage\] name=image\b/.test(log)) {
+            fail("log do DeployRecord não evidencia as etapas cacheáveis [build-stage] (compile/typecheck/image)");
           }
           const imageMatches = log.match(/commit-[a-f0-9]{12}-[a-f0-9]{12}/i);
           recordSummary = {

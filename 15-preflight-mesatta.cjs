@@ -294,7 +294,7 @@ async function main() {
     };
     if (!persistentUploads) {
       fail(
-        `uploads do container atual não estão persistentes no volume /app/uploads (state=${uploadsInfo.publicUploadsState}, target=${uploadsInfo.publicUploadsTarget || "?"}). Execute 06-migrar-uploads-mesatta.sh status/apply antes do deploy.`,
+        `uploads do container atual não estão persistentes no volume /app/uploads (state=${uploadsInfo.publicUploadsState}, target=${uploadsInfo.publicUploadsTarget || "?"}). NÃO repetir a migração 06 (já concluída); investigue o volume atual antes do deploy.`,
       );
     }
   }
