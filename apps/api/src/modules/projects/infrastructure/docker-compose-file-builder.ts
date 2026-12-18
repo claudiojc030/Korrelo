@@ -2,6 +2,8 @@ import { Injectable } from "@nestjs/common";
 import type { DeployConfig, DatabaseServiceConfig, HealthcheckConfig } from "../domain/container-orchestrator";
 import { ENV_FILENAME } from "../domain/container-orchestrator";
 import {
+  CANDIDATE_DEPLOY_ENV_VALUE,
+  PRODUCTION_DEPLOY_ENV_VALUE,
   STAGING_DEPLOY_ENV_VALUE,
   STAGING_DEPLOY_ENV_VAR,
 } from "../domain/staging-config";
@@ -185,6 +187,7 @@ export class DockerComposeFileBuilder {
       `      - ${envFilePath}`,
       "    environment:",
       `      NODE_OPTIONS: "${nodeOptions}"`,
+      `      ${STAGING_DEPLOY_ENV_VAR}: "${PRODUCTION_DEPLOY_ENV_VALUE}"`,
       "    ports:",
       // Bind só em 127.0.0.1: sem isso o Docker publica em 0.0.0.0 e
       // IGNORA o ufw pra portas mapeadas via -p/ports (o Docker mexe direto
@@ -243,7 +246,9 @@ export class DockerComposeFileBuilder {
     if (config.candidate) {
       lines.push(
         // Slot blue-green de produção: mesma imagem/env/volumes/limites do
-        // `app`, em outra porta local. NÃO recebe KORRELO_DEPLOY_ENV=staging.
+        // `app`, em outra porta local. Recebe papel explícito de candidato:
+        // não é staging (o app precisa funcionar para o tráfego real), mas
+        // também não pode iniciar rotinas de background durante a coexistência.
         "  app_candidate:",
         ...(imageLine ? [imageLine] : []),
         `    container_name: ${config.candidate.containerName}`,
@@ -252,6 +257,7 @@ export class DockerComposeFileBuilder {
         `      - ${envFilePath}`,
         "    environment:",
         `      NODE_OPTIONS: "${nodeOptions}"`,
+        `      ${STAGING_DEPLOY_ENV_VAR}: "${CANDIDATE_DEPLOY_ENV_VALUE}"`,
         "    ports:",
         `      - "127.0.0.1:${config.candidate.hostPort}:${config.containerPort}"`,
         "    volumes:",

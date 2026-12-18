@@ -39,6 +39,16 @@ export const MAX_STAGING_HEALTH_TIMEOUT_SECONDS = 300;
  */
 export const STAGING_DEPLOY_ENV_VAR = "KORRELO_DEPLOY_ENV";
 export const STAGING_DEPLOY_ENV_VALUE = "staging";
+/**
+ * Papel dos containers de produção no blue-green.
+ *
+ * `app` (canônico) recebe `production`; `app_candidate` recebe `candidate`.
+ * A variável é a mesma e continua reservada: o projeto não pode defini-la.
+ * Aplicações podem usar o papel para não iniciar rotinas de background no
+ * candidato temporário, mesmo quando ele já recebe tráfego.
+ */
+export const PRODUCTION_DEPLOY_ENV_VALUE = "production";
+export const CANDIDATE_DEPLOY_ENV_VALUE = "candidate";
 
 /**
  * Prefixo de variável de ambiente aplicada SÓ no staging.

@@ -75,6 +75,7 @@ describe("DockerComposeFileBuilder (Wave 2)", () => {
     expect(appBlock).not.toContain("uploads-staging-data");
     expect(candidateBlock).toContain("- uploads-data:/app/uploads");
     expect(candidateBlock).not.toContain("uploads-staging-data");
+    expect(candidateBlock).toContain('KORRELO_DEPLOY_ENV: "candidate"');
     expect(stagingBlock).toContain("- uploads-staging-data:/app/uploads");
     expect(stagingBlock).not.toContain("- uploads-data:/app/uploads");
     expect(compose).toContain("  uploads-data:\n");
@@ -218,14 +219,26 @@ describe("DockerComposeFileBuilder (Wave 2)", () => {
     expect(compose).not.toContain("korrelo-shared");
   });
 
-  it("só o app_staging recebe a identificação de ambiente de teste", () => {
-    const compose = builder.build(baseConfig(), "Node.js");
+  it("cada slot recebe seu papel explícito em KORRELO_DEPLOY_ENV", () => {
+    const compose = builder.build(
+      baseConfig({
+        candidate: { containerName: "korrelo-app-1234abcd-candidate", hostPort: 3102 },
+      }),
+      "Node.js",
+    );
     const appBlock = compose.slice(compose.indexOf("  app:"), compose.indexOf("  app_staging:"));
-    const stagingBlock = compose.slice(compose.indexOf("  app_staging:"));
+    const stagingBlock = compose.slice(
+      compose.indexOf("  app_staging:"),
+      compose.indexOf("  app_candidate:"),
+    );
+    const candidateBlock = compose.slice(
+      compose.indexOf("  app_candidate:"),
+      compose.lastIndexOf("\nvolumes:"),
+    );
 
+    expect(appBlock).toContain('KORRELO_DEPLOY_ENV: "production"');
     expect(stagingBlock).toContain('KORRELO_DEPLOY_ENV: "staging"');
-    // Produção NUNCA recebe a variável.
-    expect(appBlock).not.toContain("KORRELO_DEPLOY_ENV");
+    expect(candidateBlock).toContain('KORRELO_DEPLOY_ENV: "candidate"');
   });
 
   it("env_file exclusivo do staging só entra no app_staging", () => {
@@ -277,7 +290,9 @@ describe("DockerComposeFileBuilder (Wave 2)", () => {
     expect(candidateBlock).toContain('restart: "no"');
     expect(candidateBlock).toContain('korrelo.ephemeral: "true"');
     expect(candidateBlock).toContain("mem_limit: 700m");
-    expect(candidateBlock).not.toContain("KORRELO_DEPLOY_ENV");
+    // Candidato NÃO é staging, mas tem papel próprio para não rodar rotinas de background.
+    expect(candidateBlock).toContain('KORRELO_DEPLOY_ENV: "candidate"');
+    expect(candidateBlock).not.toContain('KORRELO_DEPLOY_ENV: "staging"');
     expect(candidateBlock).not.toContain("app_staging");
   });
 });
