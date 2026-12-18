@@ -119,7 +119,7 @@ async function main() {
   if (snapshot.state !== "recovery_required") {
     const abandon = await request("POST", "/deploy-jobs/build-window/abandon", {
       token,
-      body: { reason: "producao-1a0b38a: encerramento de janela exclusiva residual" },
+      body: { reason: "producao-e41edac: encerramento de janela exclusiva residual" },
     });
     if (!abandon.ok) fail(`falha ao abandonar janela residual (HTTP ${abandon.status})`, abandon.json || abandon.text?.slice(0, 300));
     console.log(JSON.stringify({ abandoned: true, state: abandon.json?.state ?? "recovery_required" }, null, 2));

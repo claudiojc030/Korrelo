@@ -7,7 +7,7 @@ BASE="${KORRELO_OPS_BASE:-$(ls -1dt "$HOME"/korrelo-release-ops-* 2>/dev/null | 
 [ -n "$BASE" ] && [ -f "$BASE/runtime-env.sh" ] || { echo "ABORT: execute primeiro o 01-diagnostico.sh" >&2; exit 1; }
 # shellcheck source=/dev/null
 source "$BASE/runtime-env.sh"
-MESATTA_SHA="${1:-${MESATTA_PATCH_SHA:-63d4c81a32e2a2e9bea7d7df942c1f177dcb6662}}"
+MESATTA_SHA="${1:-${MESATTA_PATCH_SHA:-7093235360308072183feded35f2d8c6527abac1}}"
 case "$MESATTA_SHA" in
   *[!0-9a-fA-F]*|"") echo "ABORT: SHA do patch Mesatta inválido: $MESATTA_SHA" >&2; exit 2;;
 esac

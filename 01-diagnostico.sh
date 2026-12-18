@@ -5,8 +5,8 @@
 set -euo pipefail
 
 REPO="${KORRELO_REPO:-$HOME/korrelo}"
-CANDIDATE_SHA="e41edac41069f155dd4022369b1fbdbed1b9b463"
-CANDIDATE_TREE="7c3cd08acf75764599631f45f0bad227b0e91cf9"
+CANDIDATE_SHA="9e43374b419433c77a904320f88bb31544bc319a"
+CANDIDATE_TREE="b7b3024e5980545109713212fae4d5b678d78db7"
 
 if ! git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "ABORT: checkout Git do Korrelo não encontrado em $REPO" >&2

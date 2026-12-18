@@ -9,10 +9,10 @@ BASE="${KORRELO_OPS_BASE:-$(ls -1dt "$HOME"/korrelo-release-ops-* 2>/dev/null | 
 source "$BASE/runtime-env.sh"
 TARGET_SHA="${CANDIDATE_SHA:?CANDIDATE_SHA ausente}"
 TARGET_TREE="${CANDIDATE_TREE:?CANDIDATE_TREE ausente}"
-RELEASE_BRANCH="${KORRELO_CORE_BRANCH:-release/staged-lowmemory-20261217}"
+RELEASE_BRANCH="${KORRELO_CORE_BRANCH:-release/concurrency-fix-20261217}"
 [ -e "$BASE/staging-path" ] && { echo "ABORT: staging já preparado em $(cat "$BASE/staging-path"); não reutilizar/remover sem revisão" >&2; exit 1; }
 
-STAGING="$(mktemp -d "$HOME/korrelo-staging-e41edac-XXXXXX")"
+STAGING="$(mktemp -d "$HOME/korrelo-staging-9e43374-XXXXXX")"
 chmod 700 "$STAGING"
 ORIGIN_URL="$(git -C "$REPO" remote get-url origin)"
 [ -n "$ORIGIN_URL" ] || { echo "ABORT: remote origin ausente em $REPO" >&2; exit 1; }

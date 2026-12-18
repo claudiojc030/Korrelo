@@ -152,6 +152,10 @@ async function main() {
     if (fs.existsSync(p)) fail(`${label} presente: ${p}`);
   }
 
+  const composeBuilderSource = String(sh("git", ["-C", repoRoot, "show", "HEAD:apps/api/src/modules/projects/infrastructure/docker-compose-file-builder.ts"], 15000).stdout || "");
+  if (!composeBuilderSource.includes("CANDIDATE_DEPLOY_ENV_VALUE") || !composeBuilderSource.includes("PRODUCTION_DEPLOY_ENV_VALUE")) {
+    fail("Core sem injecao de KORRELO_DEPLOY_ENV por papel (production/candidate) no compose");
+  }
   // 2) Processo PM2 do Core: perfil/ambiente efetivo.
   let pmList = [];
   try { pmList = JSON.parse(String(sh("pm2", ["jlist"], 20000).stdout || "[]")); } catch { fail("pm2 jlist ilegível"); }

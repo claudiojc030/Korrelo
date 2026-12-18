@@ -66,7 +66,7 @@ env.set("KORRELO_BUILDKIT_CPU_PERCENT", "60");
 env.delete("KORRELO_BUILD_ADMISSION_DISABLED");
 
 // Plano de baixa memoria homologado no laboratorio com o commit Mesatta
-// 13238036869b24288563a6e87c062c2071ec0941 (builder 1280 MB / heap 576 MB).
+// 7093235360308072183feded35f2d8c6527abac1 (builder 1280 MB / heap 576 MB).
 const LOW_MEMORY_ENV = {
   KORRELO_AUTO_BUILD_LOW_MEMORY_MB: "1280",
   KORRELO_AUTO_BUILD_LOW_MEMORY_HEAP_MB: "576",

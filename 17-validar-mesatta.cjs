@@ -18,7 +18,7 @@ const path = require("node:path");
 const cp = require("node:child_process");
 
 const [mesattaShaArg, apiBaseArg = ""] = process.argv.slice(2);
-const mesattaSha = String(mesattaShaArg || process.env.MESATTA_PATCH_SHA || "63d4c81a32e2a2e9bea7d7df942c1f177dcb6662").trim().toLowerCase();
+const mesattaSha = String(mesattaShaArg || process.env.MESATTA_PATCH_SHA || "7093235360308072183feded35f2d8c6527abac1").trim().toLowerCase();
 if (!/^[a-f0-9]{40}$/.test(mesattaSha)) {
   console.error("uso: 17-validar-mesatta.cjs <MESATTA_PATCH_SHA_40> [API_BASE]");
   process.exit(2);
@@ -170,6 +170,10 @@ async function main() {
     const health = state.Health && state.Health.Status ? state.Health.Status : null;
     if (!state.Running || state.Status !== "running") fail(`container ${project.containerName} não está running (status=${state.Status || "?"})`);
     if (health && health !== "healthy") fail(`container ${project.containerName} health=${health} (esperado healthy)`);
+    const containerEnv = Array.isArray(container.Config && container.Config.Env) ? container.Config.Env : [];
+    if (!containerEnv.includes("KORRELO_DEPLOY_ENV=production")) {
+      fail(`container ${project.containerName} sem KORRELO_DEPLOY_ENV=production (papel de producao ausente)`);
+    }
     if (!health) warnings.push("container sem Healthcheck Docker reportado");
     const cfgImage = container.Config && container.Config.Image ? String(container.Config.Image) : "";
     const expectedPattern = new RegExp(`^${project.containerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:${expectedTag}(?:-[a-f0-9]{12})?$`, "i");
